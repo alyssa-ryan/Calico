@@ -12,7 +12,7 @@ dependencies = [
     "numpy>=2.5.5",
     "pillow>=13.0.0",
     "pillow-heif>=0.21",
-    "platformdirs>=4.14.7",
+    "platformdirs>=4.14.8",
     "pydantic>=2.14.4",
     "python-multipart>=0.0.34",
     "scipy>=1.18.1",
@@ -66,14 +66,14 @@ quality = "calico.models.quality:TechnicalQuality"
 [dependency-groups]
 dev = [
     "httpx>=0.28",
-    "hypothesis>=6.170.15",
+    "hypothesis>=6.170.17",
     "mypy>=2.4.1",
     "nodejs-wheel>=22",
     "playwright>=1.65.2",
     "pre-commit>=4.0",
     "pytest>=9.2.0",
     "pytest-cov>=6.0",
-    "ruff>=0.17.5",
+    "ruff>=0.17.6",
     "scipy-stubs>=1.18.1.1",
 ]
 # Local development includes CLIP so a plain `uv sync` / `uv add` never strips

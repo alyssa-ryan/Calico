@@ -362,6 +362,47 @@ def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safe
     assert "no-reply" in found[0]
 
 
+def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_to_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", "-b", "main", str(remote), str(other))
+    _git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    _git(other, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")) == 1
+    assert "git fetch" in capsys.readouterr().err
+    _git(repo, "fetch", "-q", "origin")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin") == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_branch_name_that_is_not_utf8_does_not_stop_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    tip = _git(repo, "rev-parse", "HEAD").encode()
+    (remote / "packed-refs").write_bytes(tip + b" refs/heads/raw-\xff\n")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin") == []
+
+
 @pytest.mark.parametrize("new_branch", [True, False])
 def test_a_private_file_added_and_then_deleted_is_still_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_branch: bool

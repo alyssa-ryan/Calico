@@ -163,10 +163,10 @@ def remote_heads(target: str) -> tuple[list[str], str]:
     if listed.returncode != 0:
         why = listed.stderr.decode().strip().splitlines()
         return [], why[-1] if why else f"git ls-remote exited with {listed.returncode}"
-    return [line.split()[0] for line in listed.stdout.decode().splitlines() if line.strip()], ""
+    return [line.split()[0].decode() for line in listed.stdout.splitlines() if line.strip()], ""
 
 
-def published(target: str, remote: str) -> list[str]:
+def published(target: str, remote: str) -> tuple[list[str], bool]:
     tips, failure = remote_heads(target)
     if failure:
         sys.stderr.write(
@@ -183,7 +183,8 @@ def published(target: str, remote: str) -> list[str]:
         capture_output=True,
         check=True,
     ).stdout.decode()
-    return [line.split()[0] for line in held.splitlines() if line.endswith(" commit")]
+    found = [line.split()[0] for line in held.splitlines() if line.endswith(" commit")]
+    return found, len(found) < len(tips)
 
 
 def files(rev: str, *, changed: bool) -> list[str]:
@@ -195,7 +196,8 @@ def files(rev: str, *, changed: bool) -> list[str]:
 
 def push(local: str, remote: str, target: str) -> list[str]:
     deny = load_deny()
-    outgoing = git("rev-list", local, "--not", *published(target, remote)).decode().split()
+    held, unfetched = published(target, remote)
+    outgoing = git("rev-list", local, "--not", *held).decode().split()
     problems: list[str] = []
     for sha in outgoing:
         short = sha[:7]
@@ -213,6 +215,11 @@ def push(local: str, remote: str, target: str) -> list[str]:
         for name in names:
             problems += path_problems(name)
             problems += content_problems(name, git("show", f"{rev}:{name}"), deny)
+    if problems and unfetched:
+        sys.stderr.write(
+            "note: the remote holds commits this clone has not fetched, so some commits it "
+            "already holds may have been checked again. Run git fetch, then push again.\n"
+        )
     return list(dict.fromkeys(problems))
 
 

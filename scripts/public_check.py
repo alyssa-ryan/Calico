@@ -2,10 +2,10 @@
 
     public_check.py staged             the files a commit is about to record
     public_check.py message FILE       a commit message
-    public_check.py push LOCAL REMOTE NAME
-                                       a push to the remote NAME: the tree it sends, and the
-                                       message and emails of every commit not already on a
-                                       branch of NAME (every commit when NAME cannot be reached)
+    public_check.py push LOCAL REMOTE URL
+                                       a push to URL: the tree it sends, and the message and
+                                       emails of every commit that neither a branch at URL nor
+                                       REMOTE (the branch's tip there, as git reported it) holds
 
 Refuses private paths, photos and data files, files over 1 MB, real volume and home
 paths, content keys, emails that are not no-reply addresses and, when the private material
@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DENYLIST = ROOT / ".private" / "denylist.txt"
 MAX_BYTES = 1_000_000
 ZERO = "0" * 40
+LS_REMOTE_SECONDS = 60
 
 PRIVATE = (
     ".private/*",
@@ -146,16 +147,33 @@ def message(path: str) -> list[str]:
     return text_problems("commit message", text, load_deny(), keys=True)
 
 
-def published(remote_name: str, remote: str) -> list[str]:
-    listed = subprocess.run(  # noqa: S603
-        ["git", "ls-remote", "--heads", remote_name],  # noqa: S607
-        cwd=ROOT,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        capture_output=True,
-        check=False,
-    )
-    lines = listed.stdout.decode().splitlines() if listed.returncode == 0 else []
-    tips = [line.split()[0] for line in lines if line.strip()]
+def remote_heads(target: str) -> tuple[list[str], str]:
+    try:
+        listed = subprocess.run(  # noqa: S603
+            ["git", "ls-remote", "--heads", target],  # noqa: S607
+            cwd=ROOT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=LS_REMOTE_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return [], f"no answer in {LS_REMOTE_SECONDS} s"
+    if listed.returncode != 0:
+        why = listed.stderr.decode().strip().splitlines()
+        return [], why[-1] if why else f"git ls-remote exited with {listed.returncode}"
+    return [line.split()[0] for line in listed.stdout.decode().splitlines() if line.strip()], ""
+
+
+def published(target: str, remote: str) -> list[str]:
+    tips, failure = remote_heads(target)
+    if failure:
+        sys.stderr.write(
+            f"note: could not ask the remote which commits it already holds ({failure}), so "
+            "every commit not on the branch being updated is checked. Check the network and "
+            "your access to the remote, then push again.\n"
+        )
     if remote != ZERO:
         tips.append(remote)
     held = subprocess.run(
@@ -175,9 +193,9 @@ def files(rev: str, *, changed: bool) -> list[str]:
     return list(filter(None, git(*listing, "-z", "--name-only", rev).decode().split("\0")))
 
 
-def push(local: str, remote: str, remote_name: str) -> list[str]:
+def push(local: str, remote: str, target: str) -> list[str]:
     deny = load_deny()
-    outgoing = git("rev-list", local, "--not", *published(remote_name, remote)).decode().split()
+    outgoing = git("rev-list", local, "--not", *published(target, remote)).decode().split()
     problems: list[str] = []
     for sha in outgoing:
         short = sha[:7]

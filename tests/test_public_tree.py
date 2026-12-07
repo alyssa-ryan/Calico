@@ -271,8 +271,13 @@ def test_a_local_copy_of_a_branch_the_remote_does_not_hold_is_not_trusted(
     assert "no-reply" in found[0]
 
 
+def test_the_push_hook_checks_against_the_url_it_pushes_to() -> None:
+    hook = (ROOT / "scripts" / "git-hooks" / "pre-push").read_text()
+    assert 'push "$local_sha" "$remote_sha" "$url"' in hook
+
+
 def test_when_the_remote_cannot_be_reached_every_commit_is_checked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     remote, repo = tmp_path / "remote.git", tmp_path / "repo"
     _git(tmp_path, "init", "-q", "--bare", str(remote))
@@ -286,6 +291,52 @@ def test_when_the_remote_cannot_be_reached_every_commit_is_checked(
     monkeypatch.setattr(check, "ROOT", repo)
     monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
     found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+    assert "could not ask the remote" in capsys.readouterr().err
+
+
+def test_a_remote_that_does_not_answer_in_time_counts_as_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    real_run = subprocess.run
+
+    def slow_remote(args: list[str], **kwargs: object) -> object:
+        if args[1] == "ls-remote":
+            raise subprocess.TimeoutExpired(args, check.LS_REMOTE_SECONDS)
+        return real_run(args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(check.subprocess, "run", slow_remote)
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no answer" in capsys.readouterr().err
+
+
+def test_when_the_remote_cannot_be_reached_the_old_tip_git_reported_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    remote.rename(tmp_path / "moved.git")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    found = check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin")
     assert len(found) == 1
     assert "no-reply" in found[0]
 

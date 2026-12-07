@@ -11,7 +11,7 @@ dependencies = [
     "fastapi>=0.165.0",
     "numpy>=2.5.5",
     "pillow>=13.0.0",
-    "pillow-heif>=0.21",
+    "pillow-heif>=1.9.0",
     "platformdirs>=4.14.7",
     "pydantic>=2.14.4",
     "python-multipart>=0.0.34",
@@ -28,7 +28,7 @@ ml = [
     "open-clip-torch>=2.29",
     "timm>=1.0.31",
     "torch>=2.15.0",
-    "transformers>=5.23.0",
+    "transformers>=5.24.1",
 ]
 # RAW files without a JPEG beside them (LibRaw): uv sync --extra raw
 raw = [

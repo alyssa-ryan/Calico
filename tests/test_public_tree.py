@@ -350,7 +350,7 @@ def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safe
     _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
     _git(repo, "remote", "add", "origin", str(remote))
     _git(repo, "push", "-q", "origin", "main")
-    _git(tmp_path, "clone", "-q", str(remote), str(other))
+    _git(tmp_path, "clone", "-q", "-b", "main", str(remote), str(other))
     _git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
     _git(other, "push", "-q", "origin", "main")
     _git(repo, "switch", "-q", "-c", "work")

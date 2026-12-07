@@ -206,6 +206,7 @@ def test_a_commit_already_on_another_remote_is_still_checked_for_this_one(
 ) -> None:
     public, fork, repo = tmp_path / "public.git", tmp_path / "fork.git", tmp_path / "repo"
     _git(tmp_path, "init", "-q", "--bare", str(public))
+    _git(tmp_path, "init", "-q", "--bare", str(fork))
     _git(tmp_path, "init", "-q", "-b", "main", str(repo))
     _git(repo, "commit", "-q", "--allow-empty", "-m", "public already")
     _git(repo, "remote", "add", "origin", str(public))
@@ -214,12 +215,98 @@ def test_a_commit_already_on_another_remote_is_still_checked_for_this_one(
     _git(repo, "push", "-q", "origin", "main")
     _git(repo, "switch", "-q", "-c", "work")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "only elsewhere\n\n" + _signed("me"))
-    _git(repo, "update-ref", f"refs/remotes/{other}/work", "HEAD")
+    _git(repo, "push", "-q", other, "work")
     monkeypatch.setattr(check, "ROOT", repo)
     monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
     head = _git(repo, "rev-parse", "HEAD")
     assert check.push(head, check.ZERO, other) == []
     found = check.push(head, check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_an_existing_branch_is_not_checked_again_for_commits_the_remote_already_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "work")
+    _git(repo, "push", "-q", "origin", "work")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "work")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    found = check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_a_local_copy_of_a_branch_the_remote_does_not_hold_is_not_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "unpublished\n\n" + _signed("me"))
+    _git(repo, "update-ref", "refs/remotes/origin/work", "HEAD")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_when_the_remote_cannot_be_reached_every_commit_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    remote.rename(tmp_path / "moved.git")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", str(remote), str(other))
+    _git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    _git(other, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
     assert len(found) == 1
     assert "no-reply" in found[0]
 

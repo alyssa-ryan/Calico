@@ -3,8 +3,9 @@
     public_check.py staged             the files a commit is about to record
     public_check.py message FILE       a commit message
     public_check.py push LOCAL REMOTE NAME
-                                       every commit a push to the remote NAME sends: its tree,
-                                       message and emails
+                                       a push to the remote NAME: the tree it sends, and the
+                                       message and emails of every commit not already on a
+                                       branch of NAME (every commit when NAME cannot be reached)
 
 Refuses private paths, photos and data files, files over 1 MB, real volume and home
 paths, content keys, emails that are not no-reply addresses and, when the private material
@@ -14,6 +15,7 @@ is present, any word of ``.private/denylist.txt`` (which this file never names).
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -144,18 +146,26 @@ def message(path: str) -> list[str]:
     return text_problems("commit message", text, load_deny(), keys=True)
 
 
-def published(remote_name: str) -> list[str]:
-    own = f"refs/remotes/{remote_name}/"
-    keys = subprocess.run(
-        ["git", "config", "--name-only", "--get-regexp", r"^remote\..+\.url$"],  # noqa: S607
+def published(remote_name: str, remote: str) -> list[str]:
+    listed = subprocess.run(  # noqa: S603
+        ["git", "ls-remote", "--heads", remote_name],  # noqa: S607
         cwd=ROOT,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         capture_output=True,
         check=False,
+    )
+    lines = listed.stdout.decode().splitlines() if listed.returncode == 0 else []
+    tips = [line.split()[0] for line in lines if line.strip()]
+    if remote != ZERO:
+        tips.append(remote)
+    held = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],  # noqa: S607
+        cwd=ROOT,
+        input="".join(f"{tip}\n" for tip in tips).encode(),
+        capture_output=True,
+        check=True,
     ).stdout.decode()
-    names = [key[len("remote.") : -len(".url")] for key in keys.split()]
-    longer = [f"refs/remotes/{other}/" for other in names if other.startswith(f"{remote_name}/")]
-    refs = git("for-each-ref", "--format=%(refname)", own).decode().split()
-    return [ref for ref in refs if not any(ref.startswith(o) for o in longer)]
+    return [line.split()[0] for line in held.splitlines() if line.endswith(" commit")]
 
 
 def files(rev: str, *, changed: bool) -> list[str]:
@@ -167,8 +177,7 @@ def files(rev: str, *, changed: bool) -> list[str]:
 
 def push(local: str, remote: str, remote_name: str) -> list[str]:
     deny = load_deny()
-    span = [local, "--not", *published(remote_name)] if remote == ZERO else [f"{remote}..{local}"]
-    outgoing = git("rev-list", *span).decode().split()
+    outgoing = git("rev-list", local, "--not", *published(remote_name, remote)).decode().split()
     problems: list[str] = []
     for sha in outgoing:
         short = sha[:7]

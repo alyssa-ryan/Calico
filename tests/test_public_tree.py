@@ -206,6 +206,7 @@ def test_a_commit_already_on_another_remote_is_still_checked_for_this_one(
 ) -> None:
     public, fork, repo = tmp_path / "public.git", tmp_path / "fork.git", tmp_path / "repo"
     _git(tmp_path, "init", "-q", "--bare", str(public))
+    _git(tmp_path, "init", "-q", "--bare", str(fork))
     _git(tmp_path, "init", "-q", "-b", "main", str(repo))
     _git(repo, "commit", "-q", "--allow-empty", "-m", "public already")
     _git(repo, "remote", "add", "origin", str(public))
@@ -214,7 +215,7 @@ def test_a_commit_already_on_another_remote_is_still_checked_for_this_one(
     _git(repo, "push", "-q", "origin", "main")
     _git(repo, "switch", "-q", "-c", "work")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "only elsewhere\n\n" + _signed("me"))
-    _git(repo, "update-ref", f"refs/remotes/{other}/work", "HEAD")
+    _git(repo, "push", "-q", other, "work")
     monkeypatch.setattr(check, "ROOT", repo)
     monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
     head = _git(repo, "rev-parse", "HEAD")
@@ -222,6 +223,226 @@ def test_a_commit_already_on_another_remote_is_still_checked_for_this_one(
     found = check.push(head, check.ZERO, "origin")
     assert len(found) == 1
     assert "no-reply" in found[0]
+
+
+def test_an_existing_branch_is_not_checked_again_for_commits_the_remote_already_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "work")
+    _git(repo, "push", "-q", "origin", "work")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "work")
+    _git(repo, "merge", "-q", "--no-edit", "main")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    found = check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_a_local_copy_of_a_branch_the_remote_does_not_hold_is_not_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "unpublished\n\n" + _signed("me"))
+    _git(repo, "update-ref", "refs/remotes/origin/work", "HEAD")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_the_push_hook_checks_against_the_url_it_pushes_to() -> None:
+    hook = (ROOT / "scripts" / "git-hooks" / "pre-push").read_text()
+    assert 'push "$local_sha" "$remote_sha" "$url"' in hook
+
+
+def test_when_the_remote_cannot_be_reached_every_commit_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    remote.rename(tmp_path / "moved.git")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+    assert "could not ask the remote" in capsys.readouterr().err
+
+
+def test_a_remote_that_does_not_answer_in_time_counts_as_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    real_run = subprocess.run
+
+    def slow_remote(args: list[str], **kwargs: object) -> object:
+        if args[1] == "ls-remote":
+            raise subprocess.TimeoutExpired(args, check.LS_REMOTE_SECONDS)
+        return real_run(args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(check.subprocess, "run", slow_remote)
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no answer" in capsys.readouterr().err
+
+
+def test_when_the_remote_cannot_be_reached_the_old_tip_git_reported_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    remote.rename(tmp_path / "moved.git")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    found = check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", "-b", "main", str(remote), str(other))
+    _git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    _git(other, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new\n\n" + _signed("me"))
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
+    assert len(found) == 1
+    assert "no-reply" in found[0]
+
+
+@pytest.mark.parametrize("destination", ["fetched by a remote", "a bare url", "only pushed to"])
+def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_how_to_fetch_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    destination: str,
+) -> None:
+    remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", "-b", "main", str(remote), str(other))
+    _git(other, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+    _git(other, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    url = str(remote)
+    if destination == "a bare url":
+        _git(repo, "remote", "remove", "origin")
+    if destination == "only pushed to":
+        _git(tmp_path, "init", "-q", "--bare", str(tmp_path / "mirror.git"))
+        _git(repo, "remote", "set-url", "origin", str(tmp_path / "mirror.git"))
+        _git(repo, "remote", "set-url", "--push", "origin", url)
+    assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url)) == 1
+    told = capsys.readouterr().err
+    assert "fetch every branch of the repository you are pushing to" in told
+    assert url not in told
+    if destination == "fetched by a remote":
+        _git(repo, "fetch", "-q", "origin")
+    else:
+        _git(repo, "remote", "add", "destination", url)
+        _git(repo, "fetch", "-q", "destination")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url) == []
+    assert capsys.readouterr().err == ""
+
+
+def test_an_error_from_the_remote_that_is_not_utf8_still_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    real_run = subprocess.run
+
+    def garbled_remote(args: list[str], **kwargs: object) -> object:
+        if args[1] == "ls-remote":
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: \xff\n")
+        return real_run(args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(check.subprocess, "run", garbled_remote)
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    assert "could not ask the remote" in capsys.readouterr().err
+
+
+def test_a_branch_name_that_is_not_utf8_does_not_stop_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    tip = _git(repo, "rev-parse", "HEAD").encode()
+    (remote / "packed-refs").write_bytes(tip + b" refs/heads/raw-\xff\n")
+    _git(repo, "switch", "-q", "-c", "work")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin") == []
 
 
 @pytest.mark.parametrize("new_branch", [True, False])

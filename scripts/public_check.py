@@ -17,7 +17,6 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -188,13 +187,6 @@ def published(target: str, remote: str) -> tuple[list[str], bool]:
     return found, len(found) < len(tips)
 
 
-def fetch_command(target: str) -> str:
-    for name in git("remote").decode().split():
-        if target in git("remote", "get-url", "--all", name).decode().splitlines():
-            return f"git fetch {shlex.quote(name)}"
-    return f"git remote add <name> {shlex.quote(target)}, then git fetch <name>"
-
-
 def files(rev: str, *, changed: bool) -> list[str]:
     listing: tuple[str, ...] = ("ls-tree", "-r")
     if changed:
@@ -226,8 +218,8 @@ def push(local: str, remote: str, target: str) -> list[str]:
     if problems and unfetched:
         sys.stderr.write(
             "note: the remote holds commits this clone has not fetched, so some commits it "
-            f"already holds may have been checked again. Run {fetch_command(target)}, then push "
-            "again.\n"
+            "already holds may have been checked again: fetch every branch of the repository "
+            "you are pushing to, then push again.\n"
         )
     return list(dict.fromkeys(problems))
 

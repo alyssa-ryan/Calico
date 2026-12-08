@@ -391,11 +391,11 @@ def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_how_to_fetch_it(
         _git(repo, "remote", "set-url", "--push", "origin", url)
     assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url)) == 1
     told = capsys.readouterr().err
+    assert "fetch every branch of the repository you are pushing to" in told
+    assert url not in told
     if destination == "fetched by a remote":
-        assert "git fetch origin," in told
         _git(repo, "fetch", "-q", "origin")
     else:
-        assert f"git remote add <name> {url}, then git fetch <name>" in told
         _git(repo, "remote", "add", "destination", url)
         _git(repo, "fetch", "-q", "destination")
     assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url) == []

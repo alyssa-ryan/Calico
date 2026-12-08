@@ -362,8 +362,9 @@ def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safe
     assert "no-reply" in found[0]
 
 
-def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_to_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("named", [True, False])
+def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_how_to_fetch_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], named: bool
 ) -> None:
     remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
     _git(tmp_path, "init", "-q", "--bare", str(remote))
@@ -378,11 +379,44 @@ def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_to_fetch(
     _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
     monkeypatch.setattr(check, "ROOT", repo)
     monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
-    assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")) == 1
-    assert "git fetch" in capsys.readouterr().err
+    url = str(remote)
+    if not named:
+        _git(repo, "remote", "remove", "origin")
+    assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url)) == 1
+    told = capsys.readouterr().err
+    if named:
+        assert "git fetch origin," in told
+    else:
+        assert f"git remote add <name> {url}, then git fetch <name>" in told
+        _git(repo, "remote", "add", "origin", url)
     _git(repo, "fetch", "-q", "origin")
-    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin") == []
+    assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url) == []
     assert capsys.readouterr().err == ""
+
+
+def test_an_error_from_the_remote_that_is_not_utf8_still_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "public already\n\n" + _signed("bot"))
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    pushed = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "new and clean")
+    real_run = subprocess.run
+
+    def garbled_remote(args: list[str], **kwargs: object) -> object:
+        if args[1] == "ls-remote":
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: \xff\n")
+        return real_run(args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(check.subprocess, "run", garbled_remote)
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    assert check.push(_git(repo, "rev-parse", "HEAD"), pushed, "origin") == []
+    assert "could not ask the remote" in capsys.readouterr().err
 
 
 def test_a_branch_name_that_is_not_utf8_does_not_stop_the_check(

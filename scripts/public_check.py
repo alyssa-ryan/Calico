@@ -17,6 +17,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -161,7 +162,7 @@ def remote_heads(target: str) -> tuple[list[str], str]:
     except subprocess.TimeoutExpired:
         return [], f"no answer in {LS_REMOTE_SECONDS} s"
     if listed.returncode != 0:
-        why = listed.stderr.decode().strip().splitlines()
+        why = listed.stderr.decode(errors="replace").strip().splitlines()
         return [], why[-1] if why else f"git ls-remote exited with {listed.returncode}"
     return [line.split()[0].decode() for line in listed.stdout.splitlines() if line.strip()], ""
 
@@ -185,6 +186,16 @@ def published(target: str, remote: str) -> tuple[list[str], bool]:
     ).stdout.decode()
     found = [line.split()[0] for line in held.splitlines() if line.endswith(" commit")]
     return found, len(found) < len(tips)
+
+
+def fetch_command(target: str) -> str:
+    for name in git("remote").decode().split():
+        urls = git("remote", "get-url", "--all", name) + git(
+            "remote", "get-url", "--push", "--all", name
+        )
+        if target in urls.decode().splitlines():
+            return f"git fetch {shlex.quote(name)}"
+    return f"git remote add <name> {shlex.quote(target)}, then git fetch <name>"
 
 
 def files(rev: str, *, changed: bool) -> list[str]:
@@ -218,7 +229,8 @@ def push(local: str, remote: str, target: str) -> list[str]:
     if problems and unfetched:
         sys.stderr.write(
             "note: the remote holds commits this clone has not fetched, so some commits it "
-            "already holds may have been checked again. Run git fetch, then push again.\n"
+            f"already holds may have been checked again. Run {fetch_command(target)}, then push "
+            "again.\n"
         )
     return list(dict.fromkeys(problems))
 

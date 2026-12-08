@@ -2,9 +2,10 @@
 
     public_check.py staged             the files a commit is about to record
     public_check.py message FILE       a commit message
-    public_check.py push LOCAL REMOTE NAME
-                                       every commit a push to the remote NAME sends: its tree,
-                                       message and emails
+    public_check.py push LOCAL REMOTE URL
+                                       a push to URL: the tree it sends, and the message and
+                                       emails of every commit that neither a branch at URL nor
+                                       REMOTE (the branch's tip there, as git reported it) holds
 
 Refuses private paths, photos and data files, files over 1 MB, real volume and home
 paths, content keys, emails that are not no-reply addresses and, when the private material
@@ -14,6 +15,7 @@ is present, any word of ``.private/denylist.txt`` (which this file never names).
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DENYLIST = ROOT / ".private" / "denylist.txt"
 MAX_BYTES = 1_000_000
 ZERO = "0" * 40
+LS_REMOTE_SECONDS = 60
 
 PRIVATE = (
     ".private/*",
@@ -144,18 +147,44 @@ def message(path: str) -> list[str]:
     return text_problems("commit message", text, load_deny(), keys=True)
 
 
-def published(remote_name: str) -> list[str]:
-    own = f"refs/remotes/{remote_name}/"
-    keys = subprocess.run(
-        ["git", "config", "--name-only", "--get-regexp", r"^remote\..+\.url$"],  # noqa: S607
+def remote_heads(target: str) -> tuple[list[str], str]:
+    try:
+        listed = subprocess.run(  # noqa: S603
+            ["git", "ls-remote", "--heads", target],  # noqa: S607
+            cwd=ROOT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=LS_REMOTE_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return [], f"no answer in {LS_REMOTE_SECONDS} s"
+    if listed.returncode != 0:
+        why = listed.stderr.decode(errors="replace").strip().splitlines()
+        return [], why[-1] if why else f"git ls-remote exited with {listed.returncode}"
+    return [line.split()[0].decode() for line in listed.stdout.splitlines() if line.strip()], ""
+
+
+def published(target: str, remote: str) -> tuple[list[str], bool]:
+    tips, failure = remote_heads(target)
+    if failure:
+        sys.stderr.write(
+            f"note: could not ask the remote which commits it already holds ({failure}), so "
+            "every commit not on the branch being updated is checked. Check the network and "
+            "your access to the remote, then push again.\n"
+        )
+    if remote != ZERO:
+        tips.append(remote)
+    held = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],  # noqa: S607
         cwd=ROOT,
+        input="".join(f"{tip}\n" for tip in tips).encode(),
         capture_output=True,
-        check=False,
+        check=True,
     ).stdout.decode()
-    names = [key[len("remote.") : -len(".url")] for key in keys.split()]
-    longer = [f"refs/remotes/{other}/" for other in names if other.startswith(f"{remote_name}/")]
-    refs = git("for-each-ref", "--format=%(refname)", own).decode().split()
-    return [ref for ref in refs if not any(ref.startswith(o) for o in longer)]
+    found = [line.split()[0] for line in held.splitlines() if line.endswith(" commit")]
+    return found, len(found) < len(tips)
 
 
 def files(rev: str, *, changed: bool) -> list[str]:
@@ -165,10 +194,10 @@ def files(rev: str, *, changed: bool) -> list[str]:
     return list(filter(None, git(*listing, "-z", "--name-only", rev).decode().split("\0")))
 
 
-def push(local: str, remote: str, remote_name: str) -> list[str]:
+def push(local: str, remote: str, target: str) -> list[str]:
     deny = load_deny()
-    span = [local, "--not", *published(remote_name)] if remote == ZERO else [f"{remote}..{local}"]
-    outgoing = git("rev-list", *span).decode().split()
+    held, unfetched = published(target, remote)
+    outgoing = git("rev-list", local, "--not", *held).decode().split()
     problems: list[str] = []
     for sha in outgoing:
         short = sha[:7]
@@ -186,6 +215,12 @@ def push(local: str, remote: str, remote_name: str) -> list[str]:
         for name in names:
             problems += path_problems(name)
             problems += content_problems(name, git("show", f"{rev}:{name}"), deny)
+    if problems and unfetched:
+        sys.stderr.write(
+            "note: the remote holds commits this clone has not fetched, so some commits it "
+            "already holds may have been checked again: fetch every branch of the repository "
+            "you are pushing to, then push again.\n"
+        )
     return list(dict.fromkeys(problems))
 
 

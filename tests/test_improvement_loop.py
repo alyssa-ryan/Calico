@@ -19,6 +19,7 @@ import ledger  # noqa: E402
 import list_answers  # noqa: E402
 import lock  # noqa: E402
 import loop  # noqa: E402
+import public_check  # noqa: E402
 import reviews  # noqa: E402
 import splits  # noqa: E402
 import summarize  # noqa: E402
@@ -220,45 +221,6 @@ def test_a_commit_without_a_named_author_is_refused(monkeypatch: pytest.MonkeyPa
         guard.commit_message("Loop: x")
 
 
-@pytest.mark.parametrize(
-    ("message", "names"),
-    [
-        ("Loop: x (owner, decision 0022)", ["0022"]),
-        ("Loop: x (decisions 0021 and 0022)", ["0021", "0022"]),
-        ("Loop: as docs/decisions/0022-strongest-general.md says", ["0022-strongest-general"]),
-        ("Loop: x (owner, D36; R6 reversed)", ["D36", "R6"]),
-        ("Loop: M10 and L4 in one patch", ["L4", "M10"]),
-        ("Loop: x. Review: reviews/strongest-general-l2-verdict.md", ["reviews/"]),
-        ("Loop: as 02-verification.md §5 says", ["02-verification.md"]),
-        ("Loop: see RUNBOOK.md and GLOSSARY.md", ["GLOSSARY.md", "RUNBOOK.md"]),
-        ("Loop: the report claude/improvement-loop/reports/a/dev/r.json.gz", ["reports/"]),
-    ],
-)
-def test_a_public_commit_message_naming_private_material_is_found(
-    message: str, names: list[str]
-) -> None:
-    found = loop.private_names(message)
-    for name in names:
-        assert any(name in f for f in found), (name, found)
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "Loop: strongest-yours-003 fail",
-        "Loop: register story-yours-007",
-        "Loop: story-yours validation null ladder (0.1,0.3,0.5,1.0)",
-        "Loop: y-q0 and sy-sw25 at sigma 0.3, overlap 0.857, on 2026-11-21",
-        "Loop: tracks/strongest-yours/q0.toml, tools/verdict.py and its tests",
-        "Loop: CLAUDE.md, README.md and docs/architecture.md follow the change",
-        "Merge remote-tracking branch 'origin/main' into feat/improvement-loop",
-        "Loop: commit 0a9a4d8 and https://github.com/x/y",
-    ],
-)
-def test_a_public_commit_message_naming_only_public_things_passes(message: str) -> None:
-    assert loop.private_names(message) == []
-
-
 def refusing_commit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     (tmp_path / "owner-entries.json").write_text("[]")
     monkeypatch.setattr(loop, "STATE", tmp_path)
@@ -326,7 +288,7 @@ def test_register_and_bars_commit_without_free_text(
     rows.write_text(json.dumps([{"track": TRACK, "name": "validation_looks", "value": 12}]))
     loop.cmd_bars(loop.parser().parse_args(["bars", str(rows), "--reason", "per decision 0018"]))
     assert said == [f"Loop: register {TRACK}-001", "Loop: 1 bars"]
-    assert all(loop.private_names(m) == [] for m in said)
+    assert all(public_check.private_names(m) == [] for m in said)
 
 
 def test_sandbox_profile_denies_every_path_and_the_network() -> None:

@@ -6,7 +6,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,15 +17,15 @@ import lock
 import reviews
 from guard import REAL_HOME, REPO, STATE, Refused, git
 
+sys.path.insert(0, str(REPO / "scripts"))
+import public_check
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 HOMES = STATE / "homes"
 CURRENT = STATE / "home"
 LOGS = STATE / "logs"
-LOOP_DIR = "claude/improvement-loop"
-PRIVATE_ID = re.compile(r"(?<![\w.])(?:\d{4}-[a-z][\w-]*|0\d{3}|[A-Z]\d{1,3})(?!\w)")
-PATH_LIKE = re.compile(r"[\w.-]*(?:/[\w.-]+)+/?|[\w.-]+\.(?:md|jsonl?|gz|txt|csv|tsv)\b")
 
 
 def say(text: str) -> None:
@@ -434,29 +433,10 @@ def run_checks(scope: str) -> None:
         raise Refused(f"checks failed; nothing committed (full log {log.relative_to(REPO)})")
 
 
-def private_path(token: str) -> bool:
-    token = token.rstrip("./")
-    if not token or token.startswith("/") or "//" in token or ".." in token:
-        return False
-    if (REPO / token).exists():
-        return bool(guard.ignored([token]))
-    return bool(guard.ignored([token, f"{LOOP_DIR}/{token}"]))
-
-
-def private_names(message: str) -> list[str]:
-    found = {m.group() for m in PRIVATE_ID.finditer(message)}
-    found |= {t for t in PATH_LIKE.findall(message) if private_path(t)}
-    return sorted(found)
-
-
 def refuse_private_names(message: str) -> None:
-    found = private_names(message)
-    if found:
-        raise Refused(
-            f"the commit message names private material ({', '.join(found)}) and would go to "
-            "the public repository: leave it out, or put it in --private-note, which only the "
-            "overlay's commit carries"
-        )
+    problems = public_check.name_problems("the commit message", message)
+    if problems:
+        raise Refused(problems[0])
 
 
 def messages(message: str, note: str) -> tuple[str, str]:

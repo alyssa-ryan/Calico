@@ -44,9 +44,10 @@ claude/improvement-loop/phase*/
 .github/workflows/*
 !.github/workflows/ci.yml
 
-# Working copies and files made to be opened
+# Working copies, temporary work and files made to be opened
 .loop/
 out/
+scratch/
 
 # Data: catalogs, arrays, model weights, tables, logs of answers, secrets
 *.sqlite

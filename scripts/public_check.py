@@ -47,6 +47,7 @@ PRIVATE = (
     ".github/workflows/*",
     ".loop/*",
     "out/*",
+    "scratch/*",
     ".env",
     ".env.*",
 )
@@ -74,6 +75,11 @@ REAL_PATH = re.compile(
     rf"|/Users/(?!(?:{INVENTED_USERS})\b)[a-z]"
     rf"|/home/(?!(?:{INVENTED_USERS})\b)[a-z]"
 )
+LOOP_DIR = "claude/improvement-loop"
+PRIVATE_ID = re.compile(r"(?<![\w.])(?:\d{4}-[a-z][\w-]*|0\d{3}|[A-Z]\d{1,3})(?!\w)")
+PATH_LIKE = re.compile(r"[\w.-]*(?:/[\w.-]+)+/?|[\w.-]+\.(?:md|jsonl?|gz|txt|csv|tsv)\b")
+MERGE_TITLE = re.compile(r"Merge (?:branch|remote-tracking branch|pull request) ")
+SCISSORS = "# ------------------------ >8 ------------------------"
 CONTENT_KEY = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 NO_REPLY = re.compile(r"noreply|@example\.(?:com|org|net|invalid)$", re.IGNORECASE)
@@ -88,6 +94,47 @@ def path_problems(path: str) -> list[str]:
     if DATA.search(path):
         return [f"{path}: photos and data files never go in the public repository"]
     return []
+
+
+def private_file(path: str) -> bool:
+    if path in PUBLIC or path in BANNERS:
+        return False
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in PRIVATE)
+
+
+def private_path(token: str) -> bool:
+    token = token.rstrip("./")
+    if not token or token.startswith("/") or "//" in token or ".." in token:
+        return False
+    if (ROOT / token).exists():
+        return private_file(token)
+    return private_file(token) or private_file(f"{LOOP_DIR}/{token}")
+
+
+def message_text(text: str) -> str:
+    text = text.split(SCISSORS, 1)[0]
+    lines = [line for line in text.splitlines() if not line.startswith("#")]
+    if lines and MERGE_TITLE.match(lines[0]):
+        lines = lines[1:]
+    return "\n".join(lines)
+
+
+def private_names(text: str) -> list[str]:
+    text = message_text(text)
+    found = {m.group() for m in PRIVATE_ID.finditer(text)}
+    found |= {t for t in PATH_LIKE.findall(text) if private_path(t)}
+    return sorted(found)
+
+
+def name_problems(where: str, text: str) -> list[str]:
+    names = private_names(text)
+    if not names:
+        return []
+    fix = (
+        'Write what changed in public terms ("Tighten Story-Yours\'s gain bar"), not why in '
+        'private terms ("Apply D48"); say why in the overlay (`loop commit --private-note`)'
+    )
+    return [f"{where}: it names private material ({', '.join(names)}). {fix}"]
 
 
 def deny_pattern(words: list[str]) -> re.Pattern[str] | None:
@@ -144,7 +191,9 @@ def staged() -> list[str]:
 
 def message(path: str) -> list[str]:
     text = Path(path).read_text(encoding="utf-8", errors="replace")
-    return text_problems("commit message", text, load_deny(), keys=True)
+    return text_problems("commit message", text, load_deny(), keys=True) + name_problems(
+        "commit message", text
+    )
 
 
 def remote_heads(target: str) -> tuple[list[str], str]:

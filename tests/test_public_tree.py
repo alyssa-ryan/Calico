@@ -40,6 +40,7 @@ _spec.loader.exec_module(check)
         ".github/workflows/nightly.yml",
         ".github/workflows/other.yaml",
         "out/2026-11-20-report.json",
+        "scratch/notes.txt",
         "ratings.csv",
         "photos/IMG_0001.JPG",
         "frontend/src/assets/cat.webp",
@@ -121,6 +122,71 @@ def test_the_message_names_the_rule_but_never_echoes_a_deny_list_word() -> None:
     assert "src/x.py:1" in problem
 
 
+@pytest.mark.parametrize(
+    ("message", "names"),
+    [
+        ("Apply D48", ["D48"]),
+        ("Loop: x (owner, decision 0022)", ["0022"]),
+        ("Loop: x (decisions 0021 and 0022)", ["0021", "0022"]),
+        ("Loop: as docs/decisions/0022-strongest-general.md says", ["0022-strongest-general"]),
+        ("Loop: x (owner, D36; R6 reversed)", ["D36", "R6"]),
+        ("Loop: M10 and L4 in one patch", ["L4", "M10"]),
+        ("Loop: x. Review: reviews/strongest-general-l2-verdict.md", ["reviews/"]),
+        ("Loop: as 02-verification.md §5 says", ["02-verification.md"]),
+        ("Loop: see RUNBOOK.md and GLOSSARY.md", ["GLOSSARY.md", "RUNBOOK.md"]),
+        ("Loop: the report claude/improvement-loop/reports/a/dev/r.json.gz", ["reports/"]),
+        ("Tidy docs/roadmap.md", ["docs/roadmap.md"]),
+    ],
+)
+def test_a_commit_message_naming_private_material_is_found(message: str, names: list[str]) -> None:
+    found = check.private_names(message)
+    for name in names:
+        assert any(name in f for f in found), (name, found)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Tighten Story-Yours's gain bar",
+        "Loop: strongest-yours-003 fail",
+        "Loop: register story-yours-007",
+        "Loop: story-yours validation null ladder (0.1,0.3,0.5,1.0)",
+        "Loop: y-q0 and sy-sw25 at sigma 0.3, overlap 0.857, on 2026-11-21",
+        "Loop: tracks/strongest-yours/q0.toml, tools/verdict.py and its tests",
+        "CLAUDE.md, README.md and docs/architecture.md follow the change",
+        "Ignore scratch/ and out/ in every clone",
+        "Merge remote-tracking branch 'origin/main' into feat/improvement-loop",
+        "Merge branch 'docs/claude-md-ratings' into main",
+        "Merge pull request #23 from someone/docs/claude-md-ratings-and-fanouts",
+        "Loop: commit 0a9a4d8 and https://github.com/x/y",
+        "x\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+    ],
+)
+def test_a_commit_message_naming_only_public_things_passes(message: str) -> None:
+    assert check.private_names(message) == []
+
+
+def test_git_comments_and_the_diff_below_the_scissors_are_not_the_message() -> None:
+    message = (
+        "Tighten Story-Yours's gain bar\n\n"
+        "# Changes to be committed:\n#\tmodified:   docs/decisions/0022-x.md\n"
+        "# ------------------------ >8 ------------------------\n"
+        "# Do not modify or remove the line above.\n"
+        "diff --git a/claude/improvement-loop/RUNBOOK.md b/claude/improvement-loop/RUNBOOK.md\n"
+    )
+    assert check.private_names(message) == []
+
+
+def test_the_commit_message_hook_refuses_private_names_and_says_how(tmp_path: Path) -> None:
+    edited = tmp_path / "COMMIT_EDITMSG"
+    edited.write_text("Apply D48\n")
+    (problem,) = [p for p in check.message(str(edited)) if "D48" in p]
+    assert "public terms" in problem
+    assert "--private-note" in problem
+    edited.write_text("Tighten Story-Yours's gain bar\n")
+    assert check.message(str(edited)) == []
+
+
 def test_this_tree_holds_nothing_private() -> None:
     files = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],  # noqa: S607
@@ -154,6 +220,11 @@ def test_every_workflow_but_ci_is_ignored_here(path: str, ignored: bool) -> None
         check=False,
     )
     assert (found.returncode == 0) is ignored
+
+
+def test_scratch_and_out_are_ignored_by_every_clone_not_only_this_one() -> None:
+    rules = (ROOT / ".gitignore").read_text().splitlines()
+    assert {"scratch/", "out/"} <= set(rules)
 
 
 def test_the_hooks_are_what_make_setup_switches_on() -> None:

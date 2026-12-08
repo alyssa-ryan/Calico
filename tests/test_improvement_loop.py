@@ -220,6 +220,115 @@ def test_a_commit_without_a_named_author_is_refused(monkeypatch: pytest.MonkeyPa
         guard.commit_message("Loop: x")
 
 
+@pytest.mark.parametrize(
+    ("message", "names"),
+    [
+        ("Loop: x (owner, decision 0022)", ["0022"]),
+        ("Loop: x (decisions 0021 and 0022)", ["0021", "0022"]),
+        ("Loop: as docs/decisions/0022-strongest-general.md says", ["0022-strongest-general"]),
+        ("Loop: x (owner, D36; R6 reversed)", ["D36", "R6"]),
+        ("Loop: M10 and L4 in one patch", ["L4", "M10"]),
+        ("Loop: x. Review: reviews/strongest-general-l2-verdict.md", ["reviews/"]),
+        ("Loop: as 02-verification.md §5 says", ["02-verification.md"]),
+        ("Loop: see RUNBOOK.md and GLOSSARY.md", ["GLOSSARY.md", "RUNBOOK.md"]),
+        ("Loop: the report claude/improvement-loop/reports/a/dev/r.json.gz", ["reports/"]),
+    ],
+)
+def test_a_public_commit_message_naming_private_material_is_found(
+    message: str, names: list[str]
+) -> None:
+    found = loop.private_names(message)
+    for name in names:
+        assert any(name in f for f in found), (name, found)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Loop: strongest-yours-003 fail",
+        "Loop: register story-yours-007",
+        "Loop: story-yours validation null ladder (0.1,0.3,0.5,1.0)",
+        "Loop: y-q0 and sy-sw25 at sigma 0.3, overlap 0.857, on 2026-11-21",
+        "Loop: tracks/strongest-yours/q0.toml, tools/verdict.py and its tests",
+        "Loop: CLAUDE.md, README.md and docs/architecture.md follow the change",
+        "Merge remote-tracking branch 'origin/main' into feat/improvement-loop",
+        "Loop: commit 0a9a4d8 and https://github.com/x/y",
+    ],
+)
+def test_a_public_commit_message_naming_only_public_things_passes(message: str) -> None:
+    assert loop.private_names(message) == []
+
+
+def refusing_commit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    (tmp_path / "owner-entries.json").write_text("[]")
+    monkeypatch.setattr(loop, "STATE", tmp_path)
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(loop, "git", lambda *a, **k: "")
+    monkeypatch.setattr(guard, "owner_entries", set)
+    monkeypatch.setattr(guard, "has_private", lambda: True)
+    monkeypatch.setattr(loop, "changed_files", lambda: [path])
+    monkeypatch.setattr(ledger, "open_attempts", lambda _: [])
+    monkeypatch.setattr(lock, "at", lambda _: "same")
+    monkeypatch.setattr(lock, "with_files", lambda *_: "same")
+
+    def checked(_: str) -> None:
+        raise AssertionError("the checks ran")
+
+    monkeypatch.setattr(loop, "run_checks", checked)
+
+
+def test_a_public_commit_naming_private_material_is_refused_before_the_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = "claude/improvement-loop/tools/summarize.py"
+    refusing_commit_setup(tmp_path, monkeypatch, code)
+    with pytest.raises(guard.Refused, match="--private-note"):
+        loop.commit([code], "Loop: x (decision 0022). Review: reviews/x.md")
+
+
+def test_an_overlay_only_commit_may_name_private_material(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = "claude/improvement-loop/reports/strongest-yours/dev/r.json"
+    refusing_commit_setup(tmp_path, monkeypatch, report)
+    with pytest.raises(AssertionError, match="the checks ran"):
+        loop.commit([report], "Loop: dev report for decision 0022's review, reviews/x.md")
+
+
+def test_the_private_note_goes_only_to_the_overlays_commit() -> None:
+    public, private = loop.messages("Loop: verdict change", "Review: reviews/x.md (decision 0022)")
+    assert public == "Loop: verdict change"
+    assert private == "Loop: verdict change\n\nReview: reviews/x.md (decision 0022)"
+    assert loop.messages("Loop: x", "  ") == ("Loop: x", "Loop: x")
+
+
+def test_register_and_bars_commit_without_free_text(
+    books: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said: list[str] = []
+    (tmp_path / REVIEW).parent.mkdir(parents=True)
+    (tmp_path / REVIEW).write_text(REVIEWED)
+    monkeypatch.setattr(loop, "REPO", tmp_path)
+    monkeypatch.setattr(loop, "committed_as_is", lambda _: True)
+
+    def committed(_: list[str], message: str, **__: object) -> str:
+        said.append(message)
+        return "h"
+
+    monkeypatch.setattr(loop, "commit", committed)
+    monkeypatch.setattr(loop, "head", lambda: "h")
+    monkeypatch.setattr(loop, "repo_head", lambda _: "h")
+    monkeypatch.setattr(loop, "rel", str)
+    asked = tmp_path / "attempt.json"
+    asked.write_text(json.dumps(registration(review=REVIEW, hypothesis="As decision 0001 says")))
+    loop.cmd_register(loop.parser().parse_args(["register", str(asked)]))
+    rows = tmp_path / "bars.json"
+    rows.write_text(json.dumps([{"track": TRACK, "name": "validation_looks", "value": 12}]))
+    loop.cmd_bars(loop.parser().parse_args(["bars", str(rows), "--reason", "per decision 0018"]))
+    assert said == [f"Loop: register {TRACK}-001", "Loop: 1 bars"]
+    assert all(loop.private_names(m) == [] for m in said)
+
+
 def test_sandbox_profile_denies_every_path_and_the_network() -> None:
     rules = guard.Rules(deny=(Path("/Volumes/A B/X"), Path("/Users/me/home")))
     text = guard.sandbox_profile(rules)

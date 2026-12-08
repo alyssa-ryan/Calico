@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 HOMES = STATE / "homes"
 CURRENT = STATE / "home"
 LOGS = STATE / "logs"
+LOOP_DIR = "claude/improvement-loop"
+PRIVATE_ID = re.compile(r"(?<![\w.])(?:\d{4}-[a-z][\w-]*|0\d{3}|[A-Z]\d{1,3})(?!\w)")
+PATH_LIKE = re.compile(r"[\w.-]*(?:/[\w.-]+)+/?|[\w.-]+\.(?:md|jsonl?|gz|txt|csv|tsv)\b")
 
 
 def say(text: str) -> None:
@@ -323,7 +327,7 @@ def cmd_bars(args: argparse.Namespace) -> int:
     with unwritten_if_refused(ledger.BARS):
         for row in rows:
             ledger.bar({**row, "reason": args.reason})
-        commit([rel(ledger.BARS)], f"Loop: {len(rows)} bars: {args.reason[:60]}")
+        commit([rel(ledger.BARS)], f"Loop: {len(rows)} bars")
     return 0
 
 
@@ -430,7 +434,39 @@ def run_checks(scope: str) -> None:
         raise Refused(f"checks failed; nothing committed (full log {log.relative_to(REPO)})")
 
 
-def commit(paths: list[str], message: str, *, push_after: bool = True) -> str:
+def private_path(token: str) -> bool:
+    token = token.rstrip("./")
+    if not token or token.startswith("/") or "//" in token or ".." in token:
+        return False
+    if (REPO / token).exists():
+        return bool(guard.ignored([token]))
+    return bool(guard.ignored([token, f"{LOOP_DIR}/{token}"]))
+
+
+def private_names(message: str) -> list[str]:
+    found = {m.group() for m in PRIVATE_ID.finditer(message)}
+    found |= {t for t in PATH_LIKE.findall(message) if private_path(t)}
+    return sorted(found)
+
+
+def refuse_private_names(message: str) -> None:
+    found = private_names(message)
+    if found:
+        raise Refused(
+            f"the commit message names private material ({', '.join(found)}) and would go to "
+            "the public repository: leave it out, or put it in --private-note, which only the "
+            "overlay's commit carries"
+        )
+
+
+def messages(message: str, note: str) -> tuple[str, str]:
+    note = note.strip()
+    return message, f"{message.rstrip()}\n\n{note}" if note else message
+
+
+def commit(
+    paths: list[str], message: str, *, push_after: bool = True, private_note: str = ""
+) -> str:
     guard.require_branch()
     if not (STATE / "owner-entries.json").exists():
         raise Refused("record the owner's entries first: `loop baseline` on a clean start")
@@ -451,13 +487,19 @@ def commit(paths: list[str], message: str, *, push_after: bool = True) -> str:
         [a for track in guard.TRACKS for a in ledger.open_attempts(track)],
     )
     public, private = split_private(chosen)
+    if public:
+        refuse_private_names(message)
+    public_message, private_message = messages(message, private_note)
     before = digests(chosen)
     run_checks(plan.scope)
     if digests(chosen) != before:
         raise Refused("files changed while the checks ran; nothing committed, run it again")
     heads = [
-        commit_in(p, message, private=is_private)
-        for p, is_private in ((public, False), (private, True))
+        commit_in(p, text, private=is_private)
+        for p, text, is_private in (
+            (public, public_message, False),
+            (private, private_message, True),
+        )
         if p
     ]
     if push_after:
@@ -506,7 +548,7 @@ def digests(paths: list[str]) -> dict[str, str]:
 
 
 def cmd_commit(args: argparse.Namespace) -> int:
-    commit(args.paths, args.message, push_after=not args.no_push)
+    commit(args.paths, args.message, push_after=not args.no_push, private_note=args.private_note)
     return 0
 
 
@@ -558,9 +600,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     )
     with unwritten_if_refused(ledger.REGISTRATIONS):
         entry = ledger.register(row, head=head())
-        commit(
-            [rel(ledger.REGISTRATIONS)], f"Loop: register {entry['id']}: {entry['hypothesis'][:60]}"
-        )
+        commit([rel(ledger.REGISTRATIONS)], f"Loop: register {entry['id']}")
     say(json.dumps(entry, indent=1, ensure_ascii=False))
     return 0
 
@@ -714,6 +754,7 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_py)
     m = sub.add_parser("commit")
     m.add_argument("-m", "--message", required=True)
+    m.add_argument("--private-note", default="")
     m.add_argument("--no-push", action="store_true")
     m.add_argument("paths", nargs="+")
     m.set_defaults(func=cmd_commit)

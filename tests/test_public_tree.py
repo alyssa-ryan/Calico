@@ -362,9 +362,12 @@ def test_commits_the_remote_holds_that_this_clone_never_fetched_are_skipped_safe
     assert "no-reply" in found[0]
 
 
-@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("destination", ["fetched by a remote", "a bare url", "only pushed to"])
 def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_how_to_fetch_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], named: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    destination: str,
 ) -> None:
     remote, repo, other = tmp_path / "remote.git", tmp_path / "repo", tmp_path / "other"
     _git(tmp_path, "init", "-q", "--bare", str(remote))
@@ -380,16 +383,21 @@ def test_a_refusal_behind_a_tip_this_clone_never_fetched_says_how_to_fetch_it(
     monkeypatch.setattr(check, "ROOT", repo)
     monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
     url = str(remote)
-    if not named:
+    if destination == "a bare url":
         _git(repo, "remote", "remove", "origin")
+    if destination == "only pushed to":
+        _git(tmp_path, "init", "-q", "--bare", str(tmp_path / "mirror.git"))
+        _git(repo, "remote", "set-url", "origin", str(tmp_path / "mirror.git"))
+        _git(repo, "remote", "set-url", "--push", "origin", url)
     assert len(check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url)) == 1
     told = capsys.readouterr().err
-    if named:
+    if destination == "fetched by a remote":
         assert "git fetch origin," in told
+        _git(repo, "fetch", "-q", "origin")
     else:
         assert f"git remote add <name> {url}, then git fetch <name>" in told
-        _git(repo, "remote", "add", "origin", url)
-    _git(repo, "fetch", "-q", "origin")
+        _git(repo, "remote", "add", "destination", url)
+        _git(repo, "fetch", "-q", "destination")
     assert check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, url) == []
     assert capsys.readouterr().err == ""
 

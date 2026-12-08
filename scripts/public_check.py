@@ -190,10 +190,7 @@ def published(target: str, remote: str) -> tuple[list[str], bool]:
 
 def fetch_command(target: str) -> str:
     for name in git("remote").decode().split():
-        urls = git("remote", "get-url", "--all", name) + git(
-            "remote", "get-url", "--push", "--all", name
-        )
-        if target in urls.decode().splitlines():
+        if target in git("remote", "get-url", "--all", name).decode().splitlines():
             return f"git fetch {shlex.quote(name)}"
     return f"git remote add <name> {shlex.quote(target)}, then git fetch <name>"
 

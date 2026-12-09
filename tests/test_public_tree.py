@@ -132,8 +132,7 @@ def test_the_message_names_the_rule_but_never_echoes_a_deny_list_word() -> None:
         ("Loop: x (owner, D36; R6 reversed)", ["D36", "R6"]),
         ("Loop: M10 and L4 in one patch", ["L4", "M10"]),
         ("Loop: x. Review: reviews/strongest-general-l2-verdict.md", ["reviews/"]),
-        ("Loop: as 02-verification.md §5 says", ["02-verification.md"]),
-        ("Loop: see RUNBOOK.md and GLOSSARY.md", ["GLOSSARY.md", "RUNBOOK.md"]),
+        ("Loop: see GLOSSARY.md", ["GLOSSARY.md"]),
         ("Loop: the report claude/improvement-loop/reports/a/dev/r.json.gz", ["reports/"]),
         ("Tidy docs/roadmap.md", ["docs/roadmap.md"]),
     ],
@@ -166,15 +165,13 @@ def test_a_commit_message_naming_only_public_things_passes(message: str) -> None
     assert check.private_names(message) == []
 
 
-def test_git_comments_and_the_diff_below_the_scissors_are_not_the_message() -> None:
-    message = (
-        "Tighten Story-Yours's gain bar\n\n"
-        "# Changes to be committed:\n#\tmodified:   docs/decisions/0022-x.md\n"
-        "# ------------------------ >8 ------------------------\n"
-        "# Do not modify or remove the line above.\n"
-        "diff --git a/claude/improvement-loop/RUNBOOK.md b/claude/improvement-loop/RUNBOOK.md\n"
+def test_git_comments_and_the_diff_below_the_scissors_are_read_too() -> None:
+    commented = "Tighten Story-Yours's gain bar\n\n# Apply " + "D" + "48\n"
+    assert check.private_names(commented)
+    below = (
+        "Tighten it\n# ------------------------ >8 ------------------------\n+ see " + "W" + "5\n"
     )
-    assert check.private_names(message) == []
+    assert check.private_names(below)
 
 
 def test_the_commit_message_hook_refuses_private_names_and_says_how(tmp_path: Path) -> None:
@@ -344,7 +341,7 @@ def test_a_local_copy_of_a_branch_the_remote_does_not_hold_is_not_trusted(
 
 def test_the_push_hook_checks_against_the_url_it_pushes_to() -> None:
     hook = (ROOT / "scripts" / "git-hooks" / "pre-push").read_text()
-    assert 'push "$local_sha" "$remote_sha" "$url"' in hook
+    assert 'push "$local_sha" "$remote_sha" "$url" "$remote_ref"' in hook
 
 
 def test_when_the_remote_cannot_be_reached_every_commit_is_checked(
@@ -589,3 +586,231 @@ def test_a_private_file_that_replaces_a_symlink_and_is_then_deleted_is_refused(
     found = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin")
     assert len(found) == 1
     assert "email" in found[0]
+
+
+@pytest.fixture
+def no_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "no-allow.txt")
+
+
+def _id(*parts: str) -> str:
+    return "".join(parts)
+
+
+@pytest.mark.usefixtures("no_allowlist")
+@pytest.mark.parametrize(
+    "text",
+    [
+        _id("Apply D", " 48"),
+        _id("Apply D", "-48"),
+        _id("as deci", "sion 12 says"),
+        _id("item", " 3 of the plan"),
+        _id("audit A1", "0-4"),
+        _id("audit B", "-8"),
+        _id("audit R", "-05"),
+        _id("record 00", "22"),
+        _id("W5", ".3 below"),
+        _id("2026-11-22-post", "-audit"),
+    ],
+)
+def test_more_forms_of_a_private_name_are_found(text: str) -> None:
+    assert check.private_names(text), text
+
+
+@pytest.mark.usefixtures("no_allowlist")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "H264 video",
+        "A4 paper",
+        "an S3 bucket",
+        "port 0800",
+        "ruff S311, E402, T201 and PLR2004",
+        "Z95 = 1.96 and the best F1",
+        "ViT-L/14, UTF-8 and SHA-256",
+        "on 2026-11-21 at sigma 0.3",
+        "y-q0 and sy-sw25",
+        "Add CHANGELOG.md and CONTRIBUTING.md",
+        "Read .private/denylist.txt and .claude/settings.json",
+        "ViT-B-16 and ViT-L-14",
+        "D0 = datetime(2023, 3, 1) at L0",
+        "dates 0000:00:00 and 0001:01:01, set 20991231-000000-0000",
+    ],
+)
+def test_public_words_that_look_like_names_pass(text: str) -> None:
+    assert check.private_names(text) == [], text
+
+
+def test_an_allowed_phrase_passes_and_only_that_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allow = tmp_path / "allow.txt"
+    monkeypatch.setattr(check, "ALLOW", allow)
+    phrase = _id("L", "2 distance")
+    assert check.private_names(f"use the {phrase}")
+    allow.write_text(f"# phrases\n{phrase}\n")
+    assert check.private_names(f"use the {phrase}") == []
+    assert check.private_names(_id("the L", "2 plan item"))
+
+
+@pytest.mark.usefixtures("no_allowlist")
+@pytest.mark.parametrize(
+    "text",
+    [_id("see ./do", "cs/audits/x.md"), _id("see do", "cs\\decisions\\x.md")],
+)
+def test_dotted_and_backslashed_private_paths_are_found(text: str) -> None:
+    assert check.private_names(text), text
+
+
+def test_a_loop_doc_is_private_where_it_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(check, "ROOT", tmp_path)
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    name = _id("RUN", "BOOK.md")
+    assert check.private_names(f"see {name}") == []
+    (tmp_path / check.LOOP_DIR).mkdir(parents=True)
+    (tmp_path / check.LOOP_DIR / name).write_text("x")
+    assert check.private_names(f"see {name}")
+
+
+def test_a_path_that_cannot_be_looked_at_counts_as_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(check, "ROOT", tmp_path)
+    shut = tmp_path / "shut"
+    shut.mkdir()
+    shut.chmod(0)
+    try:
+        assert check.private_path("shut/inside.txt")
+    finally:
+        shut.chmod(0o755)
+
+
+def test_a_home_path_in_the_owners_layout_is_refused() -> None:
+    assert check.content_problems("src/x.py", b"cd " + b"~/Co" + b"de/Archive/x", None)
+    assert check.content_problems("ci.yml", b"path: ~/.cache/torch", None) == []
+
+
+@pytest.mark.usefixtures("no_allowlist")
+@pytest.mark.parametrize(
+    ("title", "found"),
+    [
+        (_id("Merge branch 'D", "49-gain' into main"), True),
+        (_id("Merge pull request #30 from someone/W", "5-lock"), True),
+        ("Merge pull request #23 from someone/docs/claude-md-ratings-and-fanouts", False),
+        ("Merge branch 'docs/claude-md-ratings' into main", False),
+    ],
+)
+def test_a_merge_title_is_read_as_branch_names(title: str, *, found: bool) -> None:
+    assert bool(check.private_names(title)) is found
+
+
+def test_staged_files_are_checked_for_private_names_in_the_lines_they_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    old = _id("# as D", "12 says\n")
+    (repo / "x.py").write_text(old)
+    _git(repo, "add", "x.py")
+    _git(repo, "commit", "-q", "-m", "start")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    (repo / "x.py").write_text(old + "x = 1\n")
+    _git(repo, "add", "x.py")
+    assert check.staged() == []
+    (repo / "x.py").write_text(old + _id("x = 1  # as W", "5 says\n"))
+    _git(repo, "add", "x.py")
+    (problem,) = check.staged()
+    assert "x.py" in problem
+    assert _id("W", "5") in problem
+
+
+def test_the_files_that_list_private_paths_are_not_name_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    (repo / ".gitignore").write_text(_id("do", "cs/*\n"))
+    _git(repo, "add", ".gitignore")
+    assert check.staged() == []
+    assert ".gitignore" in check.RULE_FILES
+
+
+def test_a_push_is_checked_for_private_names_in_messages_and_the_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", str(remote))
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "-q", "origin", "main")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "DENYLIST", tmp_path / "none.txt")
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Tighten the gain bar")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert check.push(head, check.ZERO, "origin", "refs/heads/work") == []
+    (problem,) = check.push(head, check.ZERO, "origin", _id("refs/heads/D", "48-work"))
+    assert "branch" in problem
+    _git(repo, "commit", "-q", "--allow-empty", "-m", _id("Apply D", "48"))
+    (problem,) = check.push(_git(repo, "rev-parse", "HEAD"), check.ZERO, "origin", "refs/heads/w")
+    assert "commit" in problem
+
+
+def test_a_pull_request_is_checked_for_private_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "Tighten the gain bar")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    head = _git(repo, "rev-parse", "HEAD")
+    clean = {"title": "Tighten the gain bar", "body": "What changed.", "branch": "feat/bar"}
+    assert check.pull_request(base, head, **clean) == []
+    for field in clean:
+        (problem,) = check.pull_request(base, head, **{**clean, field: _id("as D", "48")})
+        assert field in problem
+    _git(repo, "commit", "-q", "--allow-empty", "-m", _id("Apply D", "48"))
+    (problem,) = check.pull_request(base, _git(repo, "rev-parse", "HEAD"), **clean)
+    assert "commit" in problem
+
+
+def test_a_pull_request_passes_over_the_commits_published_as_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "start")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", _id("Apply D", "48"))
+    old = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(check, "ROOT", repo)
+    monkeypatch.setattr(check, "ALLOW", tmp_path / "none.txt")
+    clean = {"title": "t", "body": "b", "branch": "feat/x"}
+    assert check.pull_request(base, old, **clean)
+    monkeypatch.setattr(check, "PUBLISHED_AS_IS", frozenset({old}))
+    assert check.pull_request(base, old, **clean) == []
+
+
+def test_only_the_two_commits_the_owner_left_alone_are_published_as_they_are() -> None:
+    assert len(check.PUBLISHED_AS_IS) == 2
+    assert all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in check.PUBLISHED_AS_IS)
+
+
+def test_a_deny_list_phrase_wrapped_across_lines_is_refused() -> None:
+    deny = check.deny_pattern(["Old Quarry"])
+    (problem,) = check.content_problems("src/x.py", b"x = 1\n# photos at Old\n# Quarry\n", deny)
+    assert "src/x.py:2" in problem
+    assert "Quarry" not in problem
+    assert check.content_problems("docs/a.md", b"at the Old\n> Quarry", deny)
+    assert check.content_problems("src/x.py", b"Old\n\nx = 1\nQuarry", deny) == []

@@ -1,6 +1,7 @@
 #!/bin/sh
 # The private material goes only to a *-private repository, the sealed material only to a
-# *-sealed one, and the public code to neither; every commit pushed to a public one is checked whole.
+# *-sealed one, and the public code to neither; every commit pushed to a public one is checked whole,
+# its message and the branch name included.
 set -e
 url="$2"
 root="$(git rev-parse --show-toplevel)"
@@ -24,8 +25,8 @@ if [ "$from" != "$to" ]; then
 fi
 [ "$from" = public ] || exit 0
 status=0
-while read -r _local_ref local_sha _remote_ref remote_sha; do
+while read -r _local_ref local_sha remote_ref remote_sha; do
   [ "$local_sha" = 0000000000000000000000000000000000000000 ] && continue
-  uv run --no-sync --project "$root" python "$root/scripts/public_check.py" push "$local_sha" "$remote_sha" "$url" || status=1
+  uv run --no-sync --project "$root" python "$root/scripts/public_check.py" push "$local_sha" "$remote_sha" "$url" "$remote_ref" || status=1
 done
 exit $status

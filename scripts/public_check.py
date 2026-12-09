@@ -2,17 +2,23 @@
 
     public_check.py staged             the files a commit is about to record
     public_check.py message FILE       a commit message
-    public_check.py push LOCAL REMOTE URL
-                                       a push to URL: the tree it sends, and the message and
-                                       emails of every commit that neither a branch at URL nor
-                                       REMOTE (the branch's tip there, as git reported it) holds
+    public_check.py push LOCAL REMOTE URL [REF]
+                                       a push to URL: the tree it sends, the branch name REF, and
+                                       the message and emails of every commit that neither a
+                                       branch at URL nor REMOTE (the branch's tip there, as git
+                                       reported it) holds
+    public_check.py pull-request BASE HEAD
+                                       a pull request: its title, body and branch (PR_TITLE,
+                                       PR_BODY, PR_BRANCH) and the messages of BASE..HEAD
     public_check.py crossing private|sealed GIT_DIR
                                        a commit to the overlay or the sealed store: the overlay
                                        takes no sealed path and the sealed store takes nothing else
 
 Refuses private paths, photos and data files, files over 1 MB, real volume and home
 paths, content keys, emails that are not no-reply addresses and, when the private material
-is present, any word of ``.private/denylist.txt`` (which this file never names).
+is present, any word of ``.private/denylist.txt`` (which this file never names). Messages,
+branch names, pull requests and the lines a commit adds are also refused when they name a
+private record or path, except for the exact phrases of ``.private/allow-names.txt``.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DENYLIST = ROOT / ".private" / "denylist.txt"
+ALLOW = ROOT / ".private" / "allow-names.txt"
 SEALED_LIST = Path(".private") / "sealed-paths.txt"
 OVERLAY = ".private.git"
 MAX_BYTES = 1_000_000
@@ -61,6 +68,18 @@ PUBLIC = (
     "docs/architecture.md",
     ".github/workflows/ci.yml",
 )
+TOOLING = (
+    ".private/*",
+    ".private.git/*",
+    ".sealed.git/*",
+    ".claude/*",
+    ".vscode/*",
+    ".github/workflows/*",
+    ".loop/*",
+    "scratch/*",
+    ".env",
+    ".env.*",
+)
 DATA = re.compile(
     r"\.(jpe?g|png|webp|heic|heif|gif|tiff?|bmp|dng|cr[23]|nef|arw|orf|rw2|raf|mp4|mov|m4v"
     r"|avi|mkv|3gp|sqlite3?|db|npz|npy|pt|pth|pkl|pickle|csv|tsv|jsonl)$",
@@ -71,6 +90,22 @@ BANNERS = frozenset(
     for name in ("header-960", "header-1942", "footer-960", "footer-1944")
 )
 LOCKFILES = frozenset({"uv.lock", "frontend/package-lock.json"})
+PUBLISHED_AS_IS = frozenset(
+    {
+        "ec1705e6fd7ab542a4bd17873fef5ccae1c7b8d5",
+        "559a5b4fcfdc79fb7f5241f720de254b9a168b18",
+    }
+)
+RULE_FILES = frozenset(
+    {
+        ".gitignore",
+        "CLAUDE.md",
+        "scripts/public_check.py",
+        "tests/test_public_tree.py",
+        "tests/test_improvement_loop.py",
+        "tests/test_sealed_store.py",
+    }
+)
 
 INVENTED_VOLUMES = "Archive|Backup|Spare|Photos|Travel|No|A|Drive|Disk|External"
 INVENTED_USERS = "me|someone|you|user|name|runner|catalog"
@@ -78,15 +113,36 @@ REAL_PATH = re.compile(
     rf"/Volumes/(?!(?:{INVENTED_VOLUMES})\b)[A-Z]"
     rf"|/Users/(?!(?:{INVENTED_USERS})\b)[a-z]"
     rf"|/home/(?!(?:{INVENTED_USERS})\b)[a-z]"
+    r"|~/(?:Code|Calico|Desktop|Documents|Downloads)\b"
 )
 LOOP_DIR = "claude/improvement-loop"
-PRIVATE_ID = re.compile(r"(?<![\w.])(?:\d{4}-[a-z][\w-]*|0\d{3}|[A-Z]\d{1,3})(?!\w)")
+PRIVATE_ID = re.compile(
+    r"(?<![\w.-])(?:"
+    r"\d{4}-\d{2}-\d{2}-[a-z][\w-]*"
+    r"|\d{4}-[a-z][\w-]*"
+    r"|00\d{2}(?!:)"
+    r"|[DLMRW](?:[ -]?[1-9]\d?|-\d{2})"
+    r"|A\d{2}-\d{1,2}"
+    r"|(?:B|BR|DC|DT|ER|EV|HO|ME|SG|SY)-\d{1,2}"
+    r")(?!\w)"
+)
+NUMBERED = re.compile(r"\b(?:decisions?|items?)\s+\d{1,3}\b", re.IGNORECASE)
 PATH_LIKE = re.compile(r"[\w.-]*(?:/[\w.-]+)+/?|[\w.-]+\.(?:md|jsonl?|gz|txt|csv|tsv)\b")
 MERGE_TITLE = re.compile(r"Merge (?:branch|remote-tracking branch|pull request) ")
-SCISSORS = "# ------------------------ >8 ------------------------"
+MERGE_FROM = re.compile(r"\bfrom [\w-]+/")
+MESSAGE_FIX = (
+    'Write what changed in public terms ("Tighten Story-Yours\'s gain bar"), not why in '
+    'private terms ("Apply" and a decision\'s ID); say why in the overlay '
+    "(`loop commit --private-note`)"
+)
+FILE_FIX = (
+    "Reword the added lines so they cite no private record; a phrase that is public may go "
+    "on the allowed-names list in the private material"
+)
 CONTENT_KEY = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 NO_REPLY = re.compile(r"noreply|@example\.(?:com|org|net|invalid)$", re.IGNORECASE)
+WORD_GAP = r"(?:[ \t]+|[ \t]*\n[ \t]*(?:#+|//|\*|>)?[ \t]*)"
 PLAIN_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?")
 
 
@@ -109,14 +165,19 @@ def parse_sealed(text: str) -> tuple[str, ...]:
     return tuple(line.rstrip("/") for line in lines)
 
 
-def has_overlay(root: Path) -> bool:
+def found(path: Path) -> bool | None:
+    """Whether ``path`` exists, or None where it cannot be looked at."""
     try:
-        (root / OVERLAY).stat()
+        path.stat()
     except FileNotFoundError:
         return False
     except OSError:
-        return True
+        return None
     return True
+
+
+def has_overlay(root: Path) -> bool:
+    return found(root / OVERLAY) is not False
 
 
 def sealed_paths(root: Path = ROOT) -> tuple[str, ...]:
@@ -157,45 +218,79 @@ def private_file(path: str) -> bool:
 
 
 def private_path(token: str) -> bool:
+    while token.startswith("./"):
+        token = token[2:]
     token = token.rstrip("./")
-    if not token or token.startswith("/") or "//" in token or ".." in token:
+    if (
+        not token
+        or token.startswith("/")
+        or "//" in token
+        or ".." in token
+        or any(fnmatch.fnmatchcase(token, p) or token == p.rstrip("/*") for p in TOOLING)
+    ):
         return False
-    if (ROOT / token).exists():
-        return private_file(token)
-    return private_file(token) or private_file(f"{LOOP_DIR}/{token}")
+    if private_file(token):
+        return True
+    here = found(ROOT / token)
+    if here is not False:
+        return here is None
+    inside = f"{LOOP_DIR}/{token}"
+    there = True if "/" in token else found(ROOT / inside)
+    return there is None or (there is True and private_file(inside))
 
 
-def message_text(text: str) -> str:
-    text = text.split(SCISSORS, 1)[0]
-    lines = [line for line in text.splitlines() if not line.startswith("#")]
-    if lines and MERGE_TITLE.match(lines[0]):
-        lines = lines[1:]
-    return "\n".join(lines)
+def load_allow() -> list[str]:
+    if not ALLOW.exists():
+        return []
+    lines = ALLOW.read_text(encoding="utf-8").splitlines()
+    return sorted({w.strip() for w in lines if w.strip() and not w.startswith("#")}, key=len)[::-1]
+
+
+def allowed_out(text: str) -> str:
+    for phrase in load_allow():
+        text = re.sub(rf"(?<!\w){re.escape(phrase)}(?!\w)", " ", text)
+    return text
+
+
+def ids(text: str) -> set[str]:
+    return {m.group() for m in PRIVATE_ID.finditer(text)} | {
+        m.group() for m in NUMBERED.finditer(text)
+    }
 
 
 def private_names(text: str) -> list[str]:
-    text = message_text(text)
-    found = {m.group() for m in PRIVATE_ID.finditer(text)}
-    found |= {t for t in PATH_LIKE.findall(text) if private_path(t)}
+    lines = allowed_out(text.replace("\\", "/")).splitlines()
+    title = lines[0] if lines and MERGE_TITLE.match(lines[0]) else None
+    body = "\n".join(lines[1:] if title is not None else lines)
+    found = ids(body) | {t for t in PATH_LIKE.findall(body) if private_path(t)}
+    if title is not None:
+        found |= ids(MERGE_FROM.sub(" ", title))
     return sorted(found)
 
 
-def name_problems(where: str, text: str) -> list[str]:
+def name_problems(where: str, text: str, fix: str = MESSAGE_FIX) -> list[str]:
     names = private_names(text)
     if not names:
         return []
-    fix = (
-        'Write what changed in public terms ("Tighten Story-Yours\'s gain bar"), not why in '
-        'private terms ("Apply D48"); say why in the overlay (`loop commit --private-note`)'
-    )
     return [f"{where}: it names private material ({', '.join(names)}). {fix}"]
+
+
+def branch_problems(where: str, name: str, deny: re.Pattern[str] | None) -> list[str]:
+    found = sorted(ids(allowed_out(name)))
+    problems = [f"{where}: it names private material ({', '.join(found)})"] if found else []
+    if deny is not None and deny.search(name):
+        problems.append(f"{where}: a word on the private deny list")
+    return problems
 
 
 def deny_pattern(words: list[str]) -> re.Pattern[str] | None:
     words = [w.strip() for w in words if w.strip() and not w.startswith("#")]
     if not words:
         return None
-    alternatives = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+    alternatives = "|".join(
+        WORD_GAP.join(re.escape(part) for part in w.split())
+        for w in sorted(words, key=len, reverse=True)
+    )
     return re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)", re.IGNORECASE)
 
 
@@ -217,6 +312,12 @@ def text_problems(where: str, text: str, deny: re.Pattern[str] | None, *, keys: 
             found.append(f"{at}: an email address that is not a no-reply address")
         if deny is not None and deny.search(line):
             found.append(f"{at}: a word on the private deny list")
+    if deny is not None:
+        found += [
+            f"{where}:{text.count(chr(10), 0, m.start()) + 1}: a word on the private deny list"
+            for m in deny.finditer(text)
+            if "\n" in m.group()
+        ]
     return found
 
 
@@ -233,13 +334,22 @@ def git(*args: str) -> bytes:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True).stdout  # noqa: S603, S607
 
 
+def added_lines(name: str) -> str:
+    diff = git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--", name)
+    lines = diff.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(line[1:] for line in lines if line[:1] == "+" and line[:3] != "+++")
+
+
 def staged() -> list[str]:
     deny = load_deny()
     names = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").decode()
     problems: list[str] = []
     for name in filter(None, names.split("\0")):
+        data = git("show", f":{name}")
         problems += path_problems(name)
-        problems += content_problems(name, git("show", f":{name}"), deny)
+        problems += content_problems(name, data, deny)
+        if name not in BANNERS | RULE_FILES and b"\0" not in data[:8000]:
+            problems += name_problems(f"{name}, its added lines", added_lines(name), FILE_FIX)
     return problems
 
 
@@ -297,11 +407,11 @@ def files(rev: str, *, changed: bool) -> list[str]:
     return list(filter(None, git(*listing, "-z", "--name-only", rev).decode().split("\0")))
 
 
-def push(local: str, remote: str, target: str) -> list[str]:
+def push(local: str, remote: str, target: str, ref: str = "") -> list[str]:
     deny = load_deny()
     held, unfetched = published(target, remote)
     outgoing = git("rev-list", local, "--not", *held).decode().split()
-    problems: list[str] = []
+    problems = branch_problems("the branch name", ref.removeprefix("refs/heads/"), deny)
     for sha in outgoing:
         short = sha[:7]
         info = git("show", "-s", "--format=%ae%n%ce%n%B", sha).decode()
@@ -312,6 +422,7 @@ def push(local: str, remote: str, target: str) -> list[str]:
             if not NO_REPLY.search(email)
         ]
         problems += text_problems(f"commit {short} message", body, deny, keys=True)
+        problems += name_problems(f"commit {short} message", body)
     sent = [(local, files(local, changed=False))]
     sent += [(sha, files(sha, changed=True)) for sha in outgoing]
     for rev, names in sent:
@@ -325,6 +436,18 @@ def push(local: str, remote: str, target: str) -> list[str]:
             "you are pushing to, then push again.\n"
         )
     return list(dict.fromkeys(problems))
+
+
+def pull_request(base: str, head: str, *, title: str, body: str, branch: str) -> list[str]:
+    problems = name_problems("the pull request's title", title)
+    problems += name_problems("the pull request's body", body)
+    problems += branch_problems("the pull request's branch", branch, None)
+    for sha in git("rev-list", f"{base}..{head}").decode().split():
+        if sha in PUBLISHED_AS_IS:
+            continue
+        message = git("show", "-s", "--format=%B", sha).decode()
+        problems += name_problems(f"commit {sha[:7]} message", message)
+    return problems
 
 
 def crossing(store: str, git_dir: str, root: Path = ROOT) -> list[str]:
@@ -359,8 +482,16 @@ def main(argv: list[str]) -> int:
         problems = staged()
     elif argv[:1] == ["message"] and len(argv) == 2:
         problems = message(argv[1])
-    elif argv[:1] == ["push"] and len(argv) == 4:
-        problems = push(argv[1], argv[2], argv[3])
+    elif argv[:1] == ["push"] and len(argv) in (4, 5):
+        problems = push(*argv[1:])
+    elif argv[:1] == ["pull-request"] and len(argv) == 3:
+        problems = pull_request(
+            argv[1],
+            argv[2],
+            title=os.environ.get("PR_TITLE", ""),
+            body=os.environ.get("PR_BODY", ""),
+            branch=os.environ.get("PR_BRANCH", ""),
+        )
     elif argv[:1] == ["crossing"] and len(argv) == 3 and argv[1] in ("private", "sealed"):
         problems = crossing(argv[1], argv[2])
     else:

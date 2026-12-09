@@ -1,4 +1,4 @@
-"""The module map, enforced: which parts of Calico may import which (audit A10-1, A10-2).
+"""The module map, enforced: which parts of Calico may import which.
 
 Tasks, selection helpers and models are pure (CLAUDE.md, rule 2), so they never import
 what does I/O or holds state. The engine is the selection pipeline and knows nothing of

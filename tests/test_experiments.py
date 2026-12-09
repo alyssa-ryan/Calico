@@ -1,4 +1,4 @@
-"""Counting what was tried, so a best-of-N is read as one (plan, Workstream 7: A10-3)."""
+"""Counting what was tried, so a best-of-N is read as one."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""The scratch store a run's pair comparisons read patches from (audit A01-9)."""
+"""The scratch store a run's pair comparisons read patches from."""
 
 from __future__ import annotations
 

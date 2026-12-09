@@ -1,6 +1,6 @@
 """CI runs ``make check`` on GitHub's own Linux and macOS runners, for every push to a branch
 (Dependabot's run through their pull requests) and every pull request, and nothing else: no
-self-hosted runner and no deploy (decision 0002)."""
+self-hosted runner and no deploy."""
 
 from __future__ import annotations
 
@@ -172,3 +172,16 @@ def test_majors_that_cannot_be_taken_yet_are_ignored() -> None:
     assert re.search(r'dependency-name: "open-clip-torch"\n\s+versions: \[">=4"\]', found["uv"])
     assert re.search(r'dependency-name: "typescript"\n\s+versions: \[">=6"\]', found["npm"])
     assert re.search(r'dependency-name: "@types/node"\n\s+versions: \[">=25"\]', found["npm"])
+
+
+def test_the_linux_check_refuses_a_pull_request_naming_private_material() -> None:
+    linux = jobs(CI.read_text())["linux"]
+    step = linux[linux.index("- name: Pull request names") :]
+    step = step[: step.index("\n      - ", 1)]
+    assert "public_check.py pull-request" in step
+    assert "github.event_name == 'pull_request'" in step
+    assert "dependabot[bot]" in step
+    run = [line for line in step.splitlines() if line.strip().startswith("run:")]
+    assert len(run) == 1
+    assert "${{" not in run[0]
+    assert re.search(r"^          fetch-depth: 0$", linux, re.MULTILINE)

@@ -1,4 +1,4 @@
-"""A rated story is re-scored as the task scored it (audit 10 November 2026, B-2, SY-1).
+"""A rated story is re-scored as the task scored it (10 November 2026 audit).
 
 ``calico eval stories`` used to re-add a story's score from its strength and the mean of its
 connections, which ignores ``distinct`` (31 October) and turns the roles' weights into

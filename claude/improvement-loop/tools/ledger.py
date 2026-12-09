@@ -211,7 +211,7 @@ def may_look(track: str, tier: str, attempt: str | None, *, final: bool = False)
         if used >= limit:
             raise Refused(
                 f"{track}: validation budget spent ({used}/{limit}); refresh it as "
-                "02-verification.md says, or stop"
+                "the verification rules say, or stop"
             )
         return used + 1
     every = int(bars()[track].get("locked_every", 5))

@@ -168,7 +168,7 @@ def serving(monkeypatch: pytest.MonkeyPatch, failures: list[Exception]) -> list[
 def test_a_download_that_times_out_is_tried_again_after_a_longer_wait(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # One read timing out failed a CI run on 8 November 2026 (10 November 2026 audit, B-11).
+    # One read timing out failed a CI run on 8 November 2026.
     asked = serving(
         monkeypatch,
         [TimeoutError("The read operation timed out"), urllib.error.URLError(TimeoutError())],

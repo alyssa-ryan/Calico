@@ -57,7 +57,7 @@ def test_a_gap_of_exactly_the_limit_stays_one_occasion() -> None:
 
 
 def test_photos_close_on_either_clock_are_one_occasion() -> None:
-    # Can Bros Church: five hours apart by the cameras' clocks, together in UTC.
+    # One church abroad: five hours apart by the cameras' clocks, together in UTC.
     local = [T0, T0 + timedelta(hours=5)]
     utc = [T0 + timedelta(hours=4), T0 + timedelta(hours=4, minutes=15)]
     assert split_occasions(local, 2 * HOUR, utc=utc) == [[0, 1]]

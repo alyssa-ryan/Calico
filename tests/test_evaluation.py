@@ -1043,7 +1043,7 @@ def test_strength_is_scored_over_the_whole_pool_as_strongest_ranks_it() -> None:
     # In a search the aesthetic's percentile is taken over everything at the location, so every
     # photo at the top of it sits near 1 and quality tells them apart; among the rated photos
     # alone the same percentile stretches them over 0 to 1 and drowns quality (10 November 2026
-    # audit, B-7: General's first-pick AUC read 0.667 and ships as 0.638).
+    # audit: General's first-pick AUC read 0.667 and ships as 0.638).
     photos = top_of_the_pool({"Mill": 60, "Harbor": 60, "Fern": 60})
     pools = {name: pool_around(photos, name) for name in ("Mill", "Harbor", "Fern")}
     among_rated = measure_taste(photos, feature="clip@1", quality_weight=0.2, l2=1.0)
@@ -2296,7 +2296,7 @@ def test_an_offset_yours_reads_the_candidate_general_when_one_is_measured() -> N
 
 
 def test_the_top_of_each_place_is_judged_beside_the_whole_range() -> None:
-    """Decision 3 (7 November 2026): Strongest's bar is about its first picks, so a candidate
+    """Since 7 November 2026 Strongest's bar is about its first picks, so a candidate
     is also judged by the share you liked among the top of each place's rated photos."""
     photos = [
         dataclasses.replace(p, candidate_general=float(p.liked) + 0.01 * i)

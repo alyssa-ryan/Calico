@@ -473,7 +473,7 @@ def test_ui_metadata() -> None:
 
 
 def test_fewer_distinct_moments_than_asked_for_are_noted() -> None:
-    """Audit A03-15 (a): 24 asked for, bursts collapse to fewer, and nothing said why."""
+    """24 asked for, bursts collapse to fewer, and nothing said why."""
     t0 = datetime(2023, 5, 1, 12, 0, 0)
     photos = [
         photo(f"b{i}.jpg", location="Mill", captured_at=t0 + timedelta(seconds=i)) for i in range(3)
@@ -487,7 +487,7 @@ def test_fewer_distinct_moments_than_asked_for_are_noted() -> None:
 
 
 def test_zero_quality_and_aesthetic_weights_with_a_description_are_noted() -> None:
-    """Audit A03-15 (b): both zero meant "the description alone", silently."""
+    """Both zero meant "the description alone", silently."""
     photos, v = pool(4)
     ctx, out = run(
         photos, v, options={"quality_weight": 0, "aesthetic_weight": 0}, criteria=[1, 0, 0, 0]

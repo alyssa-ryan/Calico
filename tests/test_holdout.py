@@ -1,4 +1,4 @@
-"""The frozen hold-out: drawn once, never tuned on (plan, Workstream 7: A10-3)."""
+"""The frozen hold-out: drawn once, never tuned on."""
 
 from __future__ import annotations
 

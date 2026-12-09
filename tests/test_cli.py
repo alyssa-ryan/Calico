@@ -2734,7 +2734,7 @@ def test_a_home_inside_the_archive_is_refused_but_settings_can_still_fix_it(
 def test_eval_taste_says_when_general_could_not_run(
     configured: Settings, archive: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Audit A01-7: tiny reads no text, so General is a constant there."""
+    """Tiny reads no text, so General is a constant there."""
     monkeypatch.setenv("COLUMNS", "160")
     rate_for_taste(configured, archive)
     text = invoke("eval", "taste")
@@ -2746,7 +2746,7 @@ def test_eval_taste_says_when_general_could_not_run(
 def test_eval_anchors_names_the_sessions_it_left_out(
     configured: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Audit A01-4: a session whose folders hold no photos now is left out, and named."""
+    """A session whose folders hold no photos now is left out, and named."""
     report = evaluation.AnchorReport(
         could=0, could_not=0, places=0, signals=[], skipped=["Anchors: Mill"]
     )
@@ -2758,7 +2758,7 @@ def test_eval_anchors_names_the_sessions_it_left_out(
 
 
 def test_serve_refuses_a_port_out_of_range_without_a_traceback() -> None:
-    """Audit A07-2: 70000 reached bind() and gave an OverflowError."""
+    """70000 reached bind() and gave an OverflowError."""
     result = invoke("serve", "--port", "70000", "--no-browser")
     assert result.exit_code == 2
     assert "65535" in result.output
@@ -2766,20 +2766,20 @@ def test_serve_refuses_a_port_out_of_range_without_a_traceback() -> None:
 
 
 def test_label_hints_name_the_address_serve_listens_on_by_default() -> None:
-    """Audit A07-7: one constant for serve's default and every hint that names it."""
+    """One constant for serve's default and every hint that names it."""
     assert f"http://{cli.DEFAULT_HOST}:{cli.DEFAULT_PORT}" == cli.DEFAULT_URL
     assert f"[default: {cli.DEFAULT_PORT}]" in invoke("serve", "--help").output
 
 
 def test_json_holds_no_nan_or_infinity_even_inside_tuples() -> None:
-    """Audit A07-6: tuples were not walked, so --json could print NaN, which is not JSON."""
+    """Tuples were not walked, so --json could print NaN, which is not JSON."""
     out = cli._nan_to_null({"a": (1.0, math.nan), "b": [math.inf, {"c": -math.inf}]})
     assert out == {"a": [1.0, None], "b": [None, {"c": None}]}
     json.dumps(out, allow_nan=False)
 
 
 def test_log_json_stderr_is_json_lines_only(configured: Settings, archive: Path) -> None:
-    """Audit A07-8: off a terminal the progress bar left a blank line in stderr."""
+    """Off a terminal the progress bar left a blank line in stderr."""
     result = invoke("--log-json", "-v", "index", archive)
     assert result.exit_code == 0, result.output
     lines = result.stderr.splitlines()

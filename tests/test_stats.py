@@ -1,4 +1,4 @@
-"""Intervals by place (plan, Workstream 7: A10-3, A05-3, A05-9)."""
+"""Intervals by place."""
 
 from __future__ import annotations
 

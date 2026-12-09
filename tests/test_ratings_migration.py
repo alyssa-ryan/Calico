@@ -1,4 +1,4 @@
-"""Moving every rating you gave into the journal, once (plan, Workstream 2b: migration)."""
+"""Moving every rating you gave into the journal, once."""
 
 from __future__ import annotations
 

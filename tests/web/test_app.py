@@ -1240,7 +1240,7 @@ def test_the_reading_refuses_folders_outside_the_collections(
 def test_a_nul_byte_in_a_path_is_refused_not_a_server_error(
     settings: Settings, url: str, status: int
 ) -> None:
-    """Audit A06-3: ``embedded null character`` reached the 500 handler. Pages go through
+    """``embedded null character`` reached the 500 handler. Pages go through
     the same check as assets (``_inside``)."""
     app = create_app(settings, synchronous_jobs=True)
     response = local(app, raise_server_exceptions=False).get(url)
@@ -1248,6 +1248,6 @@ def test_a_nul_byte_in_a_path_is_refused_not_a_server_error(
 
 
 def test_the_generic_error_does_not_say_what_failed() -> None:
-    """Audit A06-3: every unexpected 500 said "while selecting photos"."""
+    """Every unexpected 500 said "while selecting photos"."""
     assert "selecting" not in GENERIC_ERROR
     assert "server log" in GENERIC_ERROR

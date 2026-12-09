@@ -60,7 +60,7 @@ BEST_GENERAL = {"task": "best", "template": "general"}
 # -- the taste rule (owner decision Q1) ------------------------------------------
 
 
-def test_a_later_taste_sessions_dont_like_replaces_an_earlier_like(current: Fold) -> None:  # A05-1
+def test_a_later_taste_sessions_dont_like_replaces_an_earlier_like(current: Fold) -> None:
     labels = taste_labels(current(answer("taste", 2), answer("taste", 0, days=3)))
     assert labels.liked == {"k": False}
 

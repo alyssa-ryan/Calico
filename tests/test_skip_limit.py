@@ -1,4 +1,4 @@
-"""A run fails when more tests skip than CI expects (A09-3).
+"""A run fails when more tests skip than CI expects.
 
 The ML tests skip without PyTorch and the browser tests without Chrome, so a CI image that
 lost either would pass with whole layers untested. CI states how many skips it expects.

@@ -1,7 +1,7 @@
 """Capture times on one clock, so photos from cameras set to different zones compare.
 
-Abroad, a phone moves to local time while a camera keeps the zone it was set to: at Can
-Bros Church a Canon (-04:00) and an iPhone (+01:00) five hours apart by their clocks were
+Abroad, a phone moves to local time while a camera keeps the zone it was set to: at
+one church a Canon (-04:00) and an iPhone (+01:00) five hours apart by their clocks were
 together in UTC. Both wrote their zone, so a photo with one is put on UTC. A photo
 without one (an export that dropped it, an older camera) borrows the zone its camera used
 in the same folder, or else the folder's, if every photo there that has one agrees;

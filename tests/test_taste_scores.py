@@ -1,5 +1,5 @@
 """A taste measured on the photos a taste chose to show, and a file of scores measured beside
-General and Yours (audit 11 November 2026, steps 4 and 5): ``measure_taste`` reads the photos
+General and Yours (11 November 2026 audit): ``measure_taste`` reads the photos
 a ranking chose apart from the whole range, and a candidate that is one number per photo
 (``TastePhoto.candidate_score``) is judged with the same leave-one-location-out machinery."""
 

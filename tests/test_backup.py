@@ -1,4 +1,4 @@
-"""``calico backup``: what cannot be recomputed, in one archive (plan, Workstream 2c)."""
+"""``calico backup``: what cannot be recomputed, in one archive."""
 
 from __future__ import annotations
 

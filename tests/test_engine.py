@@ -1311,7 +1311,7 @@ def test_the_evaluations_pool_gives_each_photo_the_strength_strongest_gives_it(
     engine: Engine, archive: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # `eval taste` scored strength among the rated photos, and the search scores it over the
-    # whole location (10 November 2026 audit, B-7, SG-1): same arrays, same answer.
+    # whole location (10 November 2026 audit): same arrays, same answer.
     general_that_reads(engine, monkeypatch)
     rate(engine, old_mill(archive))
     rate(engine, [archive / "Harbor - June 2022"])
@@ -1434,7 +1434,7 @@ def test_every_label_yours_learns_from_is_one_of_your_answers(
     engine: Engine, archive: Path
 ) -> None:
     """Nothing makes a label for Yours: each training photo's label is an answer you gave,
-    to a taste or Compare session or as a 👍/👎 on Strongest (plan, decision 1)."""
+    to a taste or Compare session or as a 👍/👎 on Strongest."""
     rate(engine, old_mill(archive))
     best = engine.select(request(archive, "best"))
     for n, pick in enumerate(best.groups[0].picks[:3]):
@@ -2304,7 +2304,7 @@ def test_a_photo_filed_at_a_held_out_location_is_held_out_with_it(
     engine: Engine, archive: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The hold-out looked only at a photo's first path, so a file also filed under a held-out
-    # folder was learned from (10 November 2026 audit, B-1: 133 photos of one trip).
+    # folder was learned from (10 November 2026 audit: 133 photos of one trip).
     monkeypatch.setattr(holdout_module, "NEAR_FILES", 99)  # only the file is shared, nothing else
     shared = filed_twice(engine, archive)
     rate(engine, old_mill(archive))
@@ -2586,7 +2586,7 @@ def test_a_photo_rated_in_two_compare_sessions_counts_in_each_by_what_the_taste_
     engine: Engine, archive: Path
 ) -> None:
     # "A photo rated in two sessions counts once, in the newer" moved photos from a session the
-    # taste had not learned (out of sample) to a later one it had (10 November 2026 audit, B-6:
+    # taste had not learned (out of sample) to a later one it had (10 November 2026 audit:
     # 33 of one place's 57 photos).
     trained_taste(engine, archive)
     quarry = archive / "Quarry - July 2023"
@@ -2672,7 +2672,7 @@ def test_the_control_pool_leaves_out_what_the_hold_out_reaches(
     engine: Engine, archive: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A control photo is asked again in later sessions, so none may come from the hold-out:
-    # not a held-out location, and not a frame also filed under one (10 November 2026 audit, B-1).
+    # not a held-out location, and not a frame also filed under one (10 November 2026 audit).
     monkeypatch.setattr(holdout_module, "NEAR_FILES", 99)  # only the file is shared
     monkeypatch.setattr(controls_module, "CONTROL_PER_LOCATION", 99)  # every candidate fits
     trained_taste(engine, archive)
@@ -2892,7 +2892,7 @@ def test_compare_reads_how_many_bursts_each_sessions_pool_held_and_can_set_small
     engine: Engine, archive: Path
 ) -> None:
     # 12 November 2026: four of the 18 places read for the bar had fewer than the 100 bursts the
-    # roadmap asks of one, and nothing in the report said so.
+    # bar asks of one, and nothing in the report said so.
     trained_taste(engine, archive)
     quarry = archive / "Quarry - July 2023"
     for seed in (20, 21, 22):
@@ -3185,7 +3185,7 @@ def test_labelled_photos_missing_a_new_feature_get_it_rather_than_being_dropped(
 
 
 def test_a_reference_photo_a_task_ignores_is_not_read(engine: Engine, archive: Path) -> None:
-    """Audit A01-6: the note said the reference was ignored, yet an unreadable one failed
+    """The note said the reference was ignored, yet an unreadable one failed
     the run."""
     broken = archive / "Harbor - June 2022" / "broken.jpg"
     broken.write_bytes(b"not a photo")
@@ -3197,7 +3197,7 @@ def test_a_reference_photo_a_task_ignores_is_not_read(engine: Engine, archive: P
 def test_when_the_examples_are_the_whole_pool_the_note_says_so(
     engine: Engine, archive: Path
 ) -> None:
-    """Audit A01-14: an empty pool is not always unreadable photos."""
+    """An empty pool is not always unreadable photos."""
     harbor = archive / "Harbor - June 2022"
     examples = sorted(harbor.glob("*.jpg"))
     result = engine.select(request(archive, "best", folders=[harbor], examples=examples))
@@ -3207,7 +3207,7 @@ def test_when_the_examples_are_the_whole_pool_the_note_says_so(
 
 
 def test_taste_says_when_general_could_not_run(engine: Engine, archive: Path) -> None:
-    """Audit A01-7: with no text to read (tiny), General is a constant 0.5, and Yours was
+    """With no text to read (tiny), General is a constant 0.5, and Yours was
     measured against it without a word."""
     rate(engine, old_mill(archive))
     rate(engine, [archive / "Harbor - June 2022"])
@@ -3218,7 +3218,7 @@ def test_taste_says_when_general_could_not_run(engine: Engine, archive: Path) ->
 def test_anchor_sessions_whose_place_has_no_photos_now_are_left_out_and_named(
     engine: Engine, archive: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Audit A01-4: one session whose folder was emptied or unmounted stopped the report with
+    """One session whose folder was emptied or unmounted stopped the report with
     an IndexError."""
     made = Sessions(engine).label_anchors([archive])
     for i, item in enumerate(made.items):

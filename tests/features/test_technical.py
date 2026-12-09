@@ -93,7 +93,7 @@ def test_small_images_are_not_upscaled() -> None:
 
 def dark_noisy_blur(image: Image.Image, seed: int = 0) -> Image.Image:
     """``image`` out of focus, at a tenth of its light, with sensor noise: a dark, high-ISO
-    interior shot that missed focus (audit R-05)."""
+    interior shot that missed focus."""
     blurred = np.asarray(image.filter(ImageFilter.GaussianBlur(4)), dtype=np.float32)
     noise = np.random.default_rng(seed).normal(0, 3, blurred.shape)
     return Image.fromarray(np.clip(blurred * 0.1 + noise, 0, 255).astype(np.uint8))

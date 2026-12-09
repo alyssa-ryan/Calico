@@ -33,7 +33,7 @@ RULES = {
         "excluded from every tier and pool"
     ),
     "reserved": (
-        "decision 0016's eight places hold its 454 photos and are in no tier and no pool; a photo "
+        "the judge's eight places hold its 454 photos and are in no tier and no pool; a photo "
         "elsewhere that is the same image as, or a near-duplicate within an hour of, a photo there "
         "is excluded by itself"
     ),
@@ -112,7 +112,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if (out_dir / "places.json").exists() and not (dry or add):
         raise SystemExit(
-            "the splits are frozen and never re-drawn (02-verification.md); "
+            "the splits are frozen and never re-drawn; "
             "`--add` writes a label file the freeze left out"
         )
     eng = catalogue.engine()

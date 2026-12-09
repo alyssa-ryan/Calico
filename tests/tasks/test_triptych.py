@@ -1264,13 +1264,12 @@ def test_distinct_takes_its_share_of_the_whole_score_so_it_reorders_only_one_mom
     ],
 )
 def test_a_line_above_the_one_it_falls_to_is_refused(options: dict[str, float]) -> None:
-    """Audit A03-3: variety (or distinct) was then 1 for every story, with no word."""
+    """Variety (or distinct) was then 1 for every story, with no word."""
     with pytest.raises(InvalidRequestError, match="must be below"):
         TriptychTask().parse_options(options)
 
 
 def test_anchor_kinds_are_noted_as_ignored_around_an_anchor_photo() -> None:
-    """Audit A03-11."""
     photos, v = world(8)
     ctx, out = run(
         photos,
@@ -1284,7 +1283,7 @@ def test_anchor_kinds_are_noted_as_ignored_around_an_anchor_photo() -> None:
 
 
 def test_photos_whose_embedding_or_palette_is_not_finite_are_noted() -> None:
-    """Audit A03-16: such a photo could never be in a story, and nothing said why."""
+    """Such a photo could never be in a story, and nothing said why."""
     photos, v = world(8, extra={"palette": np.random.default_rng(0).random((8, 4))})
     v.embeddings[2] = np.nan
     v.features["palette"][5] = np.inf

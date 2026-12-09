@@ -111,7 +111,7 @@ def test_one_per_day_option_no_longer_exists() -> None:
 
 def test_defaults_are_a_close_match_and_every_frame() -> None:
     options = SameViewTask().parse_options({})
-    assert options.min_similarity == 0.75  # calibrated: see docs/roadmap.md
+    assert options.min_similarity == 0.75  # calibrated
     assert options.collapse_bursts is False
 
 

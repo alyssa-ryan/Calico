@@ -1,4 +1,4 @@
-"""The ratings journal: every answer you gave, one line each (plan, Workstream 2b)."""
+"""The ratings journal: every answer you gave, one line each."""
 
 from __future__ import annotations
 

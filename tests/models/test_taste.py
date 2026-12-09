@@ -134,7 +134,7 @@ def test_an_offset_taste_is_versioned_apart_and_not_yet_scored_in_a_search() -> 
 
 
 def test_a_taste_is_not_learned_from_values_that_are_not_finite() -> None:
-    """Audit A04-10: one NaN gave all-zero weights, a constant 0.5 saved as a taste."""
+    """One NaN gave all-zero weights, a constant 0.5 saved as a taste."""
     x = np.random.default_rng(0).normal(size=(20, 4))
     y = (x[:, 0] > 0).astype(np.int8)
     x[3, 1] = np.nan

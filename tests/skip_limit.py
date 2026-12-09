@@ -1,4 +1,4 @@
-"""Fail a run in which more tests skip than ``CALICO_MAX_SKIPPED`` (A09-3).
+"""Fail a run in which more tests skip than ``CALICO_MAX_SKIPPED``.
 
 A skip is the right answer on a laptop without Chrome, so there is no limit unless CI sets
 one: each workflow states how many tests it expects to skip on its machine, and losing

@@ -1,4 +1,4 @@
-"""The documentation quotes measured constants as the code has them (A10-9).
+"""The documentation quotes measured constants as the code has them.
 
 A constant tuned by a measurement is changed in code and quoted in the docs, and the two
 drift apart unnoticed. Each entry names a constant and the phrase a document quotes it in,

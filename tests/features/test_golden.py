@@ -1,4 +1,4 @@
-"""Each ML extractor still answers as it did when its golden output was made (A10-10).
+"""Each ML extractor still answers as it did when its golden output was made.
 
 ``uv.lock`` pins the libraries, but the weights come from the hub by name, so a replaced
 file, or a preprocessing change the lock lets in, would change every vector while the

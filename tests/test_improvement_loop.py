@@ -110,11 +110,11 @@ PRIVATE_DATA = (
     "claude/improvement-loop/reports/strongest-yours/dev/r.json",
     "claude/improvement-loop/ledger/ledger.jsonl",
     "claude/improvement-loop/ledger/looks.jsonl",
+    "claude/improvement-loop/ledger/bars.jsonl",
+    "claude/improvement-loop/ledger/registrations.jsonl",
     "docs/decisions/0021-x.md",
 )
 PUBLIC_CODE = (
-    "claude/improvement-loop/ledger/bars.jsonl",
-    "claude/improvement-loop/ledger/registrations.jsonl",
     "claude/improvement-loop/tools/loop.py",
     "claude/improvement-loop/tracks/story-yours/champion.toml",
     "docs/architecture.md",
@@ -165,6 +165,31 @@ def test_private_data_commits_to_the_overlay_and_code_to_the_public_repo(overlay
     loop.commit_in(public, "Loop: code", private=False)
     assert guard.private_git("ls-files").split() == ["reports/r.json"]
     assert guard.git("ls-files").split() == ["code.py"]
+
+
+def test_a_registration_is_found_in_whichever_repository_committed_it(
+    overlay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    books = overlay / "ledger" / "registrations.jsonl"
+    monkeypatch.setattr(ledger, "REGISTRATIONS", books)
+    books.parent.mkdir()
+    books.write_text('{"id": "t-001"}\n')
+    loop.commit_in(["ledger/registrations.jsonl"], "Loop: register t-001", private=False)
+    public = guard.git("rev-parse", "--short", "HEAD").strip()
+    guard.git("rm", "-q", "--cached", "ledger/registrations.jsonl")
+    with (overlay / ".gitignore").open("a") as handle:
+        handle.write("ledger/\n")
+    guard.git("add", ".gitignore")
+    guard.git("commit", "-q", "-m", "Keep the ledger in the overlay")
+    loop.commit_in(["ledger/registrations.jsonl"], "Loop: the ledger", private=True)
+    with books.open("a") as handle:
+        handle.write('{"id": "t-002"}\n')
+    loop.commit_in(["ledger/registrations.jsonl"], "Loop: register t-002", private=True)
+    private = guard.private_git("rev-parse", "--short", "HEAD").strip()
+    assert loop.registered_in("t-001") == public
+    assert loop.registered_in("t-002") == private
+    with pytest.raises(guard.Refused, match="never committed"):
+        loop.registered_in("t-003")
 
 
 def test_new_private_data_counts_as_changed_and_caches_do_not(overlay: Path) -> None:

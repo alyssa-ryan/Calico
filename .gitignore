@@ -39,8 +39,6 @@ claude/improvement-loop/splits/
 claude/improvement-loop/reports/
 claude/improvement-loop/reviews/
 claude/improvement-loop/ledger/*
-!claude/improvement-loop/ledger/bars.jsonl
-!claude/improvement-loop/ledger/registrations.jsonl
 claude/improvement-loop/phase*/
 .github/workflows/*
 !.github/workflows/ci.yml
@@ -64,8 +62,6 @@ scratch/
 *.csv
 *.tsv
 *.jsonl
-!claude/improvement-loop/ledger/bars.jsonl
-!claude/improvement-loop/ledger/registrations.jsonl
 .env
 .env.*
 

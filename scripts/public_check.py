@@ -60,8 +60,6 @@ PRIVATE = (
 PUBLIC = (
     "docs/architecture.md",
     ".github/workflows/ci.yml",
-    "claude/improvement-loop/ledger/bars.jsonl",
-    "claude/improvement-loop/ledger/registrations.jsonl",
 )
 DATA = re.compile(
     r"\.(jpe?g|png|webp|heic|heif|gif|tiff?|bmp|dng|cr[23]|nef|arw|orf|rw2|raf|mp4|mov|m4v"

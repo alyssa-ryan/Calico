@@ -606,11 +606,14 @@ def cmd_register(args: argparse.Namespace) -> int:
 
 
 def registered_in(attempt: str) -> str:
-    out = git("log", "--format=%h", "-S", f'"id": "{attempt}"', "--", rel(ledger.REGISTRATIONS))
-    found = out.split()
-    if not found:
-        raise Refused(f"{attempt}: its registration was never committed")
-    return found[-1]
+    for run in (git, guard.private_git) if guard.has_private() else (git,):
+        out = run(
+            "log", "--format=%h", "-S", f'"id": "{attempt}"', "--", rel(ledger.REGISTRATIONS)
+        )  # fmt: skip
+        found = out.split()
+        if found:
+            return found[-1]
+    raise Refused(f"{attempt}: its registration was never committed")
 
 
 def cmd_record(args: argparse.Namespace) -> int:

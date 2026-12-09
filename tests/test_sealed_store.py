@@ -266,6 +266,50 @@ def test_the_overlays_commit_hook_refuses_a_sealed_path(checkout: Checkout) -> N
     assert checkout.overlay("ls-files").split() == ["data/open.txt"]
 
 
+def commit_a_sealed_path_without_hooks(checkout: Checkout) -> None:
+    checkout.overlay("add", "--force", "data/open.txt", "data/one.txt")
+    git(
+        checkout.repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--git-dir=.private.git",
+        "--work-tree=.",
+        "commit",
+        "-q",
+        "-m",
+        "old",
+        env=checkout.env,
+    )
+    write(checkout.repo / "data" / "open.txt", "changed\n")
+
+
+def test_the_overlay_save_refuses_while_its_index_holds_a_sealed_path(checkout: Checkout) -> None:
+    commit_a_sealed_path_without_hooks(checkout)
+    saved = checkout.script("private.sh", "save")
+    assert saved.returncode != 0
+    assert "data/one.txt" in saved.stderr
+    assert "rm -q --cached" in saved.stderr
+    assert CONTENT not in saved.stdout + saved.stderr
+    assert checkout.git("--git-dir", str(checkout.overlay_remote), "branch", "--list") == ""
+
+
+def test_the_overlays_commit_hook_refuses_while_its_index_holds_a_sealed_path(
+    checkout: Checkout,
+) -> None:
+    commit_a_sealed_path_without_hooks(checkout)
+    checkout.overlay("add", "--force", "data/open.txt")
+    with pytest.raises(subprocess.CalledProcessError) as refused:
+        checkout.overlay("commit", "-q", "-m", "x")
+    assert "data/one.txt" in refused.value.stderr
+    assert "rm -q --cached" in refused.value.stderr
+    checkout.overlay("rm", "-q", "--cached", "data/one.txt")
+    checkout.overlay("commit", "-q", "-m", "x")
+    assert checkout.overlay("ls-files").split() == ["data/open.txt"]
+    saved = checkout.script("private.sh", "save")
+    assert saved.returncode == 0, saved.stderr
+    assert "data/one.txt" not in remote_files(checkout.overlay_remote)
+
+
 def test_the_sealed_store_saves_only_sealed_paths_then_verifies(checkout: Checkout) -> None:
     checkout.init_sealed()
     saved = checkout.script("sealed.sh", "save")

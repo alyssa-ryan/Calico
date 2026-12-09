@@ -335,7 +335,7 @@ def crossing(store: str, git_dir: str, root: Path = ROOT) -> list[str]:
     except SealedListError as error:
         return [str(error)]
     listed = subprocess.run(  # noqa: S603
-        ["git", f"--git-dir={git_dir}", "diff", "--cached", "--name-only", "-z"],  # noqa: S607
+        ["git", f"--git-dir={git_dir}", "ls-files", "-z"],  # noqa: S607
         cwd=root,
         capture_output=True,
         check=True,
@@ -344,13 +344,13 @@ def crossing(store: str, git_dir: str, root: Path = ROOT) -> list[str]:
     if store == "private":
         return [
             f"{name}: sealed, so it is kept only in the sealed store (`make sealed-save`); "
-            f"unstage it here with `git --git-dir={OVERLAY} restore --staged -- {name}`"
+            f"take it out of this index with `git --git-dir={OVERLAY} rm -q --cached -- {name}`"
             for name in names
             if is_sealed(name, sealed)
         ]
     return [
         f"{name}: not on {SEALED_LIST}, and the sealed store holds only what it lists; "
-        f"unstage it with `git --git-dir=.sealed.git restore --staged -- {name}`"
+        f"take it out with `git --git-dir=.sealed.git rm -q --cached -- {name}`"
         for name in names
         if not is_sealed(name, sealed)
     ]

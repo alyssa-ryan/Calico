@@ -132,7 +132,7 @@ case "$command" in
     outside=$(sg diff --cached --name-only | while IFS= read -r f; do
       is_sealed "$f" || printf '%s ' "$f"
     done)
-    [ -z "$outside" ] || refuse "the sealed store holds only what $LIST lists; unstage the rest with git --git-dir=.sealed.git restore --staged -- PATH: $outside"
+    [ -z "$outside" ] || refuse "the sealed store holds only what $LIST lists; take the rest out with git --git-dir=.sealed.git rm -q --cached -- PATH: $outside"
     if sg diff --cached --quiet; then
       echo "Nothing new in the sealed store."
     else

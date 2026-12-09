@@ -21,9 +21,9 @@ case "${1:-status}" in
     # shellcheck disable=SC2086
     pg add --all --force -- $specs $skip
     # shellcheck disable=SC2086
-    crossed=$(pg diff --cached --name-only -- $sealed | tr '\n' ' ')
+    crossed=$(pg ls-files -- $sealed | tr '\n' ' ')
     if [ -n "$crossed" ]; then
-      echo "refused: sealed paths are staged in the private material, and they are kept only in the sealed store (make sealed-save); unstage them with git --git-dir=.private.git --work-tree=. restore --staged -- PATH: $crossed" >&2
+      echo "refused: sealed paths are in the private material's index, and they are kept only in the sealed store (make sealed-save); take them out with git --git-dir=.private.git --work-tree=. rm -q --cached -- PATH: $crossed" >&2
       exit 1
     fi
     if pg diff --cached --quiet; then

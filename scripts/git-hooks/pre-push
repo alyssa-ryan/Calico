@@ -1,24 +1,28 @@
 #!/bin/sh
-# The private material goes only to a *-private repository and the public code never does;
-# every commit pushed to a public one is checked whole.
+# The private material goes only to a *-private repository, the sealed material only to a
+# *-sealed one, and the public code to neither; every commit pushed to a public one is checked whole.
 set -e
 url="$2"
 root="$(git rev-parse --show-toplevel)"
 case "$url" in
-  *-private | *-private.git | *-private/) to_private=yes ;;
-  *) to_private=no ;;
+  *-private | *-private.git | *-private/) to=private ;;
+  *-sealed | *-sealed.git | *-sealed/) to=sealed ;;
+  *) to=public ;;
 esac
-if [ "$(basename "$(git rev-parse --absolute-git-dir)")" = .private.git ]; then
-  if [ "$to_private" = no ]; then
-    echo "refused: the private material is pushed only to a *-private repository, not $url" >&2
-    exit 1
-  fi
-  exit 0
-fi
-if [ "$to_private" = yes ]; then
-  echo "refused: this is the public repository; $url is the private one" >&2
+case "$(basename "$(git rev-parse --absolute-git-dir)")" in
+  .private.git) from=private ;;
+  .sealed.git) from=sealed ;;
+  *) from=public ;;
+esac
+if [ "$from" != "$to" ]; then
+  case "$from" in
+    private) echo "refused: the private material is pushed only to a *-private repository, not $url" ;;
+    sealed) echo "refused: the sealed material is pushed only to a *-sealed repository, not $url" ;;
+    public) echo "refused: this is the public repository; $url is a $to one" ;;
+  esac >&2
   exit 1
 fi
+[ "$from" = public ] || exit 0
 status=0
 while read -r _local_ref local_sha _remote_ref remote_sha; do
   [ "$local_sha" = 0000000000000000000000000000000000000000 ] && continue

@@ -1,7 +1,12 @@
 #!/bin/sh
 # Refuse private material before it is committed, then run the format, lint and type hooks.
+# The private material takes no sealed path, and the sealed store takes nothing else.
 set -e
 root="$(git rev-parse --show-toplevel)"
-[ "$(basename "$(git rev-parse --absolute-git-dir)")" = .private.git ] && exit 0
+git_dir="$(git rev-parse --absolute-git-dir)"
+case "$(basename "$git_dir")" in
+  .private.git) exec uv run --no-sync --project "$root" python "$root/scripts/public_check.py" crossing private "$git_dir" ;;
+  .sealed.git) exec uv run --no-sync --project "$root" python "$root/scripts/public_check.py" crossing sealed "$git_dir" ;;
+esac
 uv run --no-sync --project "$root" python "$root/scripts/public_check.py" staged
 uv run --no-sync --project "$root" pre-commit run --hook-stage pre-commit

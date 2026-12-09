@@ -25,6 +25,7 @@ src/calico/web/static/dist/
 # Private material that shares this folder (its own repository, .private.git)
 .private/
 .private.git/
+.sealed.git/
 .claude/
 /docs/*
 !/docs/architecture.md

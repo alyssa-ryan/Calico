@@ -144,7 +144,9 @@ def overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for prefix in ((), (f"--git-dir={private}", f"--work-tree={tmp_path}")):
         run(*prefix, "config", "user.name", "loop")
         run(*prefix, "config", "user.email", "loop@users.noreply.github.com")
-    (tmp_path / ".gitignore").write_text(".private.git/\nreports/\n__pycache__/\n")
+    (tmp_path / ".gitignore").write_text(".private.git/\n.private/\nreports/\n__pycache__/\n")
+    (tmp_path / ".private").mkdir()
+    (tmp_path / ".private" / "sealed-paths.txt").write_text("reports/sealed\n")
     monkeypatch.setattr(guard, "REPO", tmp_path)
     monkeypatch.setattr(guard, "PRIVATE_GIT", private)
     monkeypatch.setattr(guard, "PRIVATE_SCOPE", (".",))
@@ -173,6 +175,21 @@ def test_new_private_data_counts_as_changed_and_caches_do_not(overlay: Path) -> 
     changed = loop.changed_files()
     assert "reports/r.json" in changed
     assert not any("__pycache__" in f for f in changed)
+
+
+def test_sealed_data_never_counts_as_changed(overlay: Path) -> None:
+    (overlay / "reports" / "sealed").mkdir(parents=True)
+    (overlay / "reports" / "sealed" / "s.json").write_text("{}\n")
+    (overlay / "reports" / "r.json").write_text("{}\n")
+    changed = loop.changed_files()
+    assert "reports/r.json" in changed
+    assert not any("sealed/" in f for f in changed)
+
+
+def test_without_the_sealed_list_the_loop_refuses_and_says_how(overlay: Path) -> None:
+    (overlay / ".private" / "sealed-paths.txt").unlink()
+    with pytest.raises(guard.Refused, match="restore it from the overlay"):
+        loop.changed_files()
 
 
 def test_private_data_without_the_overlay_is_refused(
@@ -229,6 +246,7 @@ def refusing_commit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path:
     monkeypatch.setattr(guard, "owner_entries", set)
     monkeypatch.setattr(guard, "has_private", lambda: True)
     monkeypatch.setattr(loop, "changed_files", lambda: [path])
+    monkeypatch.setattr(loop, "sealed", lambda: ())
     monkeypatch.setattr(ledger, "open_attempts", lambda _: [])
     monkeypatch.setattr(lock, "at", lambda _: "same")
     monkeypatch.setattr(lock, "with_files", lambda *_: "same")
@@ -246,6 +264,19 @@ def test_a_public_commit_naming_private_material_is_refused_before_the_checks(
     refusing_commit_setup(tmp_path, monkeypatch, code)
     with pytest.raises(guard.Refused, match="--private-note"):
         loop.commit([code], "Loop: x (decision 0022). Review: reviews/x.md")
+
+
+SEALED_FILE = "claude/improvement-loop/ledger/sealed.json"
+
+
+@pytest.mark.parametrize("named", [SEALED_FILE, "claude/improvement-loop/ledger"])
+def test_the_loop_never_commits_a_sealed_path_however_it_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: str
+) -> None:
+    refusing_commit_setup(tmp_path, monkeypatch, SEALED_FILE)
+    monkeypatch.setattr(loop, "sealed", lambda: (SEALED_FILE,))
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        loop.commit([named], "Loop: x")
 
 
 def test_an_overlay_only_commit_may_name_private_material(
@@ -726,6 +757,26 @@ def test_frozen_splits_are_checked_file_by_file(
     assert ledger.verify_splits() == ["no frozen splits"]
 
 
+def test_a_split_kept_elsewhere_may_be_absent_but_never_changed_or_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    splits_dir = f.loop_splits(tmp_path / "splits")
+    monkeypatch.setattr(ledger, "SPLITS", splits_dir)
+    elsewhere = splits_dir / "validation" / "strongest-yours.json"
+    elsewhere.unlink()
+    assert ledger.verify_splits() == ["validation/strongest-yours.json"]
+    assert ledger.verify_splits(absent_ok=lambda name: name.startswith("validation/")) == []
+    dev = next((splits_dir / "dev").glob("*.json"))
+    dev.write_text(dev.read_text() + " ")
+    assert ledger.verify_splits(absent_ok=lambda _: True) == [f"dev/{dev.name}"]
+    dev.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            ledger.verify_splits(absent_ok=lambda _: True)
+    finally:
+        dev.chmod(0o600)
+
+
 def test_made_up_splits_have_every_tier_and_track_file_of_the_real_ones(tmp_path: Path) -> None:
     splits_dir = f.loop_splits(tmp_path / "splits")
     places = json.loads((splits_dir / "places.json").read_text())["places"]
@@ -1069,6 +1120,7 @@ def test_a_measure_change_is_not_committed_while_an_attempt_is_open(
     monkeypatch.setattr(
         loop, "changed_files", lambda: ["claude/improvement-loop/tools/summarize.py"]
     )
+    monkeypatch.setattr(loop, "sealed", lambda: ())
     monkeypatch.setattr(ledger, "open_attempts", lambda track: [f"{track}-009"])
     monkeypatch.setattr(lock, "at", lambda _: "before")
     monkeypatch.setattr(lock, "with_files", lambda *_: "after")

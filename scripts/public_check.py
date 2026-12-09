@@ -6,6 +6,9 @@
                                        a push to URL: the tree it sends, and the message and
                                        emails of every commit that neither a branch at URL nor
                                        REMOTE (the branch's tip there, as git reported it) holds
+    public_check.py crossing private|sealed GIT_DIR
+                                       a commit to the overlay or the sealed store: the overlay
+                                       takes no sealed path and the sealed store takes nothing else
 
 Refuses private paths, photos and data files, files over 1 MB, real volume and home
 paths, content keys, emails that are not no-reply addresses and, when the private material
@@ -23,6 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DENYLIST = ROOT / ".private" / "denylist.txt"
+SEALED_LIST = Path(".private") / "sealed-paths.txt"
+OVERLAY = ".private.git"
 MAX_BYTES = 1_000_000
 ZERO = "0" * 40
 LS_REMOTE_SECONDS = 60
@@ -30,6 +35,7 @@ LS_REMOTE_SECONDS = 60
 PRIVATE = (
     ".private/*",
     ".private.git/*",
+    ".sealed.git/*",
     ".claude/*",
     ".vscode/*",
     "docs/*",
@@ -83,6 +89,56 @@ SCISSORS = "# ------------------------ >8 ------------------------"
 CONTENT_KEY = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 NO_REPLY = re.compile(r"noreply|@example\.(?:com|org|net|invalid)$", re.IGNORECASE)
+PLAIN_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*/?")
+
+
+class SealedListError(Exception):
+    pass
+
+
+def parse_sealed(text: str) -> tuple[str, ...]:
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    bad = [
+        line
+        for line in lines
+        if not PLAIN_PATH.fullmatch(line) or {".", ".."} & set(line.rstrip("/").split("/"))
+    ]
+    if bad:
+        raise SealedListError(
+            f"{SEALED_LIST}: every line must be a plain relative path (no '*', ':(', spaces, "
+            f"'.' or '..'), not {bad}; correct it before going on"
+        )
+    return tuple(line.rstrip("/") for line in lines)
+
+
+def has_overlay(root: Path) -> bool:
+    try:
+        (root / OVERLAY).stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def sealed_paths(root: Path = ROOT) -> tuple[str, ...]:
+    if not has_overlay(root):
+        return ()
+    try:
+        paths = parse_sealed((root / SEALED_LIST).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        paths = ()
+    if not paths:
+        raise SealedListError(
+            f"{SEALED_LIST} is missing or lists no path, and this checkout has the private "
+            "overlay: restore it from the overlay (`make private-status` shows it) before going on"
+        )
+    return paths
+
+
+def is_sealed(path: str, sealed: tuple[str, ...]) -> bool:
+    path = path.rstrip("/")
+    return any(path == s or path.startswith(f"{s}/") for s in sealed)
 
 
 def path_problems(path: str) -> list[str]:
@@ -273,6 +329,33 @@ def push(local: str, remote: str, target: str) -> list[str]:
     return list(dict.fromkeys(problems))
 
 
+def crossing(store: str, git_dir: str, root: Path = ROOT) -> list[str]:
+    try:
+        sealed = sealed_paths(root)
+    except SealedListError as error:
+        return [str(error)]
+    listed = subprocess.run(  # noqa: S603
+        ["git", f"--git-dir={git_dir}", "diff", "--cached", "--name-only", "-z"],  # noqa: S607
+        cwd=root,
+        capture_output=True,
+        check=True,
+    ).stdout.decode()
+    names = [name for name in listed.split("\0") if name]
+    if store == "private":
+        return [
+            f"{name}: sealed, so it is kept only in the sealed store (`make sealed-save`); "
+            f"unstage it here with `git --git-dir={OVERLAY} restore --staged -- {name}`"
+            for name in names
+            if is_sealed(name, sealed)
+        ]
+    return [
+        f"{name}: not on {SEALED_LIST}, and the sealed store holds only what it lists; "
+        f"unstage it with `git --git-dir=.sealed.git restore --staged -- {name}`"
+        for name in names
+        if not is_sealed(name, sealed)
+    ]
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["staged"]:
         problems = staged()
@@ -280,6 +363,8 @@ def main(argv: list[str]) -> int:
         problems = message(argv[1])
     elif argv[:1] == ["push"] and len(argv) == 4:
         problems = push(argv[1], argv[2], argv[3])
+    elif argv[:1] == ["crossing"] and len(argv) == 3 and argv[1] in ("private", "sealed"):
+        problems = crossing(argv[1], argv[2])
     else:
         sys.stderr.write(__doc__ or "")
         return 2

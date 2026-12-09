@@ -21,7 +21,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 import public_check
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 HOMES = STATE / "homes"
 CURRENT = STATE / "home"
@@ -393,7 +393,24 @@ def porcelain(out: str) -> set[str]:
     return files
 
 
+def sealed() -> tuple[str, ...]:
+    try:
+        return public_check.sealed_paths(REPO)
+    except public_check.SealedListError as error:
+        raise Refused(str(error)) from error
+
+
+def refuse_sealed(paths: Iterable[str], shut: tuple[str, ...]) -> None:
+    found = sorted(p for p in paths if public_check.is_sealed(p, shut))
+    if found:
+        raise Refused(
+            f"{found} are sealed: the loop never commits them; the owner keeps them in the "
+            "sealed store with `make sealed-save`"
+        )
+
+
 def changed_files() -> set[str]:
+    shut = sealed()
     files = porcelain(git("status", "--porcelain=v1", "-uall", "-z"))
     if guard.has_private():
         out = guard.private_git(
@@ -402,7 +419,7 @@ def changed_files() -> set[str]:
         )  # fmt: skip
         theirs = sorted(f for f in porcelain(out) if not any(j in f for j in guard.JUNK))
         files |= guard.ignored(theirs)
-    return files
+    return {f for f in files if not public_check.is_sealed(f, shut)}
 
 
 def split_private(paths: list[str]) -> tuple[list[str], list[str]]:
@@ -453,6 +470,8 @@ def commit(
     if git("diff", "--cached", "--name-only").strip():
         raise Refused("something is already staged; the loop stages only its own files")
     named = guard.check_commit_paths(paths, guard.owner_entries())
+    shut = sealed()
+    refuse_sealed(named.paths, shut)
     changed = changed_files()
     chosen = sorted(
         f for f in changed if any(f == p or f.startswith(p.rstrip("/") + "/") for p in named.paths)
@@ -460,6 +479,7 @@ def commit(
     missing = [p for p in named.paths if not any(c == p or c.startswith(p + "/") for c in chosen)]
     if missing:
         raise Refused(f"no change to commit in {missing}")
+    refuse_sealed(chosen, shut)
     plan = guard.check_commit_paths(chosen, guard.owner_entries())
     lock.refuse_change(
         lock.at("HEAD"),

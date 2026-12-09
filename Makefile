@@ -13,6 +13,7 @@ setup: ## Create the environment (Python incl. CLIP, Node via uv), build the UI,
 	$(MAKE) ui
 	git config core.hooksPath scripts/git-hooks
 	@if [ -d .private.git ]; then git --git-dir=.private.git config core.hooksPath scripts/git-hooks; fi
+	@if [ -d .sealed.git ]; then git --git-dir=.sealed.git config core.hooksPath scripts/git-hooks; fi
 
 .PHONY: check
 check: ui-check ui ## Everything CI runs: Python format/lint/types, UI checks, all tests + coverage
@@ -60,6 +61,22 @@ private-status: ## What changed in the private material (when this checkout has 
 .PHONY: private-save
 private-save: ## Commit the private material and push it to calico-private
 	@scripts/private.sh save
+
+.PHONY: sealed-status
+sealed-status: ## What changed in the sealed material (owner only; names, never contents)
+	@scripts/sealed.sh status
+
+.PHONY: sealed-save
+sealed-save: ## Commit the sealed material, push it to calico-sealed, then verify it
+	@scripts/sealed.sh save
+
+.PHONY: sealed-verify
+sealed-verify: ## Check that calico-sealed holds every sealed file as it is here (OK or FAILED)
+	@scripts/sealed.sh verify
+
+.PHONY: sealed-backup
+sealed-backup: ## Write the sealed store to a checked bundle in DIR (DIR=folder)
+	@scripts/sealed.sh backup "$(DIR)"
 
 .PHONY: deploy-local
 deploy-local: ## Update this computer's running Calico from GitHub (REF=branch to try one; needs the private deploy script)

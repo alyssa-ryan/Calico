@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from guard import LOOP, REPO, TIERS, TRACKS, Refused
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 BOOKS = LOOP / "ledger"
@@ -233,15 +234,20 @@ def log_look(row: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-def verify_splits() -> list[str]:
+def verify_splits(absent_ok: Callable[[str], bool] = lambda _: False) -> list[str]:
     sums = SPLITS / "SHA256SUMS"
     if not sums.exists():
         return ["no frozen splits"]
     bad = []
     for line in sums.read_text().splitlines():
         digest, name = line.split("  ", 1)
-        path = SPLITS / name
-        if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        try:
+            data = (SPLITS / name).read_bytes()
+        except FileNotFoundError:
+            if not absent_ok(name):
+                bad.append(name)
+            continue
+        if hashlib.sha256(data).hexdigest() != digest:
             bad.append(name)
     return bad
 

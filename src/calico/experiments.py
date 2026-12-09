@@ -1,4 +1,4 @@
-"""``<home>/experiments.jsonl``: every setting a ``calico eval`` measured (audit A10-3).
+"""``<home>/experiments.jsonl``: every setting a ``calico eval`` measured.
 
 Trying twelve settings on the same ratings and keeping the best makes the best look
 better than it is. So each eval that can vary a setting adds one line naming what it

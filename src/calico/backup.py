@@ -1,7 +1,7 @@
 """``calico backup``: everything in the Calico home that cannot be recomputed, in one file.
 
 The catalog, thumbnails and features can be rebuilt from the archive; your ratings, label
-sets, saved runs and trained taste cannot (audit A10-12). A backup is one
+sets, saved runs and trained taste cannot. A backup is one
 ``calico-backup-<date>-<time>.tar.gz`` holding:
 
 * ``ratings/``, ``labels/`` (with ``references/`` and the trash), ``runs/`` (a 👍/👎 on a

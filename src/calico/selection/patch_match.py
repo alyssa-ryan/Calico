@@ -12,7 +12,7 @@ of sky anywhere, but only one patch of the photo can be the reference patch's be
 in return. Pure: arrays in, one number per photo out.
 
 The share still ignores *where* the matches are, so a room with the same windows in other
-places can share as much as the view itself (audit A10-7). ``consistent_shares`` keeps only
+places can share as much as the view itself. ``consistent_shares`` keeps only
 the matches that agree on one placement of the reference in the photo. Its constants are
 chosen, not yet measured: ``calico eval same-view --geometry`` measures the whole measure
 against the share before any of them is tuned.

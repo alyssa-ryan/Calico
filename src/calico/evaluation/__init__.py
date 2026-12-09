@@ -277,7 +277,7 @@ def sample_by_value(
     ``exclude`` (already rated) are never drawn; a place with no more left than a session
     (``TASTE_SAMPLE``: the random photos and the quotas) is taken whole, and shuffled like
     any other: listed best first, it would show the rater General's ranking (10 November
-    2026 audit, B-8)."""
+    2026 audit)."""
     pool = [k for k in ranked if k not in exclude]
     rng = np.random.default_rng(seed)
     if len(pool) <= TASTE_RANDOM + sum(quota for _, quota in VALUE_QUOTAS):
@@ -700,7 +700,7 @@ class ExampleEvaluated:
     score: Averaged
     copies: float = 0.0
     """Labelled photos per draw left out as an example saved again (the same file, or a
-    copy of its frame): scored, a copy of an example is a match for free (audit A05-8)."""
+    copy of its frame): scored, a copy of an example is a match for free."""
     nearby: float = 0.0
     """... and as shot within ``BURST_SECONDS`` of one (same search only)."""
 
@@ -1021,7 +1021,7 @@ def view_differences(
 
 
 GEOMETRY_BAND = (0.12, 0.30)
-"""Patch shares where the share alone is least sure (audit A10-7): from below the possible
+"""Patch shares where the share alone is least sure: from below the possible
 tier (0.18) to above the sure one (0.25). Look-alike rooms at one place share as much here
 as true repeats at another, so this is where matches in place could tell them apart. Taken
 from the audit, not measured: it is where to look, not a cut. Move it with the tiers."""
@@ -1254,7 +1254,7 @@ def taste_apart(photos: Sequence[TastePhoto], places: Collection[str]) -> Apart:
     """``photos`` not at ``places``, nor at a place whose name probably means one of them,
     nor a copy of a photo at one. Held out by name alone, a judged photo saved twice, or a
     trip filed under two names, would be learned from as another place's: with an
-    embedding, a copy with the same label is a near-perfect predictor (audit A05-4)."""
+    embedding, a copy with the same label is a near-perfect predictor."""
     at = [p for p in photos if p.location in places]
     groups = {p.place for p in at} | set(places)
     frames = {p.frame for p in at}
@@ -1502,7 +1502,7 @@ class TasteReport:
 type TasteFit = Literal["centred", "offset", "leaning", "by_scale", "top_pairs", "embedding"]
 TASTE_FITS: tuple[TasteFit, ...] = ("centred", "offset", "leaning", "by_scale", "top_pairs")
 """Other ways of fitting Yours, each measured against today's (``measure_taste(fit=...)``).
-``centred``: each photo's vector minus its place's mean (audit A10-4). You judge photos
+``centred``: each photo's vector minus its place's mean. You judge photos
 against others at the same place, but places sit apart in every embedding and you like
 more at some than at others, so a taste fitted across places partly learns "this kind of
 site". Centred, only the differences within a place are left to learn. Yours is linear, so
@@ -1521,15 +1521,15 @@ October 2026), on CLIP: -0.07 [-0.12, -0.01] at l2 10, -0.02 [-0.05, 0.02] at 10
 nearly a direction Yours can already learn: the offset adds no new view, and today's fit
 stays.
 
-``leaning``: Yours leans on General where its ratings hold few photos like the one scored
-(audit plan S6). Yours is fitted as today; General is calibrated on the same ratings
+``leaning``: Yours leans on General where its ratings hold few photos like the one scored.
+Yours is fitted as today; General is calibrated on the same ratings
 (``models.taste.fit_general``); their log-odds are mixed by how familiar each photo is
 (``models.taste.familiarity``). Unlike the offset, the mix differs photo by photo: Yours is
 learned mostly from abandoned places and ranks worse than General on trips, where it has
 seen little. Where every photo is as familiar as the typical rated one, it is today's Yours.
 Kept only if trips improve and the abandoned places hold (``fitted_by_collection``).
-Measured on 1,611 ratings at 32 places (7 November 2026), CLIP: travel +0.03 [-0.11, 0.11]
-at 9 places, explore -0.01 [-0.04, 0.02] at 18. Travel moved up but cannot be shown on so
+Measured on 1,611 ratings at 32 places (7 November 2026), CLIP: trips +0.03 [-0.11, 0.11]
+at 9 places, abandoned places -0.01 [-0.04, 0.02] at 18. Trips moved up but cannot be shown on so
 few places, so today's fit stays; it is worth running again when more trips are rated.
 
 ``by_scale``: how much you like each scale (``models.taste.scale_offsets``) is learned apart
@@ -1555,13 +1555,13 @@ place, it learns only from the top.
 ``embedding`` (not a ``--fit``: ``calico eval taste --yours-embedder``): Yours fitted as
 today, on another embedding's vectors (``TastePhoto.candidate_vector``), such as CLIP
 ViT-L/14 against today's B/16. Paired with today's Yours on the same photos, so the
-difference has its own interval (roadmap, "ViT-L/14, planned")."""
+difference has its own interval."""
 
 
 TOP_SHARE = 0.25
 """The top of a place for judging first picks among rated photos: its strongest quarter by
 strength. Strongest's bar is about what it shows first, and the whole-range AUC counts
-the order of weak photos as much (decision 3, 7 November 2026). A candidate General cannot
+the order of weak photos as much (7 November 2026). A candidate General cannot
 run Strongest here, so its first picks are judged among the photos you rated."""
 
 WIN_PLACES = 5
@@ -2081,7 +2081,7 @@ class Disagreement:
 @dataclass(frozen=True)
 class Disagreements:
     """The rated photos General and Yours rank furthest apart, by whom you sided with, widest
-    first (audit plan S5). ``counts``: how many there are of each, in field order, beyond
+    first. ``counts``: how many there are of each, in field order, beyond
     the ``DISAGREEMENT_COUNT`` or so shown."""
 
     general_missed: tuple[Disagreement, ...]
@@ -2459,7 +2459,7 @@ class Pool:
     """Everything catalogued at a place: what Strongest ranks when you search there. Strength is
     scored over it, not among the rated photos alone: a rated photo sits near the top of its
     pool's aesthetic, and the percentile among the rated photos stretches those over 0 to 1,
-    drowning the quality that orders them in a search (10 November 2026 audit, B-7: General's
+    drowning the quality that orders them in a search (10 November 2026 audit: General's
     first-pick AUC read 0.667 and ships as 0.638)."""
 
     keys: tuple[str, ...]
@@ -2555,8 +2555,8 @@ COMPARE_PICKS = 30
 the shortlist (which may be any size), two overlapping 30s rated in a sitting."""
 
 BAR_AT = 30
-"""Where the bar is read: the liked share of each list's first 30 (roadmap, "Strongest's
-bar"). A session that shows more is read at 60 as well (``PRECISION_AT``), never in the bar's
+"""Where the bar is read: the liked share of each list's first 30.
+A session that shows more is read at 60 as well (``PRECISION_AT``), never in the bar's
 own figure: 12 November 2026, a session of 60 had counted twice as many photos as one of 30."""
 
 
@@ -2698,12 +2698,12 @@ class CompareReport:
 CURVE_STEP = 10
 """Each list is read in tens: the liked share of its first ten picks, the next ten, and so on.
 Where the owner stops scrolling is one number a search could record; until it does, this says
-how fast the list stops being good (10 November 2026 audit, SG-8)."""
+how fast the list stops being good (10 November 2026 audit)."""
 
 PRECISION_AT = (10, 20, 30, 60)
 """How far down a list the liked share is read as one number: the owner takes 5 to 25 of the
 first 30 to 60 into the edit (a take rate from 8% to 83%), so a bar at 30 alone answers another
-question than the one the list is used for (10 November 2026 audit, section 14, item 5)."""
+question than the one the list is used for (10 November 2026 audit)."""
 
 RUNNING_LINE = 0.8
 """The liked share so far under which a list has stopped being good: what the marker's line
@@ -3079,7 +3079,7 @@ class StoryReport:
 @dataclass(frozen=True)
 class StoryReports:
     """Stories rated whole in sessions, and 👍/👎 given on story results (the older way):
-    two kinds of answer, measured apart and never pooled (audit A05-10)."""
+    two kinds of answer, measured apart and never pooled."""
 
     sessions: StoryReport
     results: StoryReport
@@ -3095,7 +3095,7 @@ def measure_stories(
     """Would variety (``variants``: too alike, weight) rank the stories you liked above
     the ones you rejected? No variety first: each story as the task saved it (strength, its
     connections or roles, distinct) with variety taken out, the same for every story whether
-    or not it was told with variety (10 November 2026 audit, B-2: not a score re-added without
+    or not it was told with variety (10 November 2026 audit: not a score re-added without
     ``distinct``). Scores are compared within a run or session (the connections are percentiles
     of its pool) and each counts by its pairs.
 
@@ -3409,7 +3409,7 @@ TODAY, LEARNED, LEARNED_ALONE = "today", "learned", "learned, sessions only"
 from every other place's answers and finished stories, and from the answers alone."""
 LEARNED_SWAPS = "learned, with swaps"
 """The scorer learned from them and from swapped stories too (``SignalledStory.swapped``):
-an opt-in variant (owner's Q4, 30 October 2026), judged on your answers alone and adopted
+an opt-in variant (30 October 2026), judged on your answers alone and adopted
 only if its range lies above today's."""
 
 STORY_SWAPS_PER_SIDE = 1
@@ -3494,7 +3494,7 @@ def learn_stories(
     """Would a regularised logistic over the story signals, learned from your answers, rank
     the stories that work above those that don't better than today's way? Each session is
     judged by a scorer learned apart from its places (``learned_apart``), its stories
-    compared within it, and the difference from today paired by session (audit A10-14).
+    compared within it, and the difference from today paired by session.
     ``names`` are the sessions' names to show."""
     seen = [list(s.signals) for s in stories]
     common = [

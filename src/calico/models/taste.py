@@ -103,7 +103,7 @@ def fit_taste(
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     if not np.isfinite(x).all() or (general is not None and not np.isfinite(general).all()):
-        # One NaN gave all-zero weights: a constant saved as if it were a taste (A04-10).
+        # One NaN gave all-zero weights: a constant saved as if it were a taste.
         raise ValueError("Learning a taste needs features that are all finite numbers.")
     if not np.isin(y, (0, 1)).all():
         raise ValueError("Learning a taste needs labels of 1 for a like and 0 for a dislike.")
@@ -337,7 +337,7 @@ def lean_on_general(
 ) -> NDArray[np.float32]:
     """p(you like it), mixing Yours's and General's (calibrated, ``general_probability``)
     log-odds by how ``familiar`` (``familiarity``) each photo is: Yours's where your ratings
-    know photos like it, General's where they do not (audit plan S6)."""
+    know photos like it, General's where they do not."""
     w = np.asarray(familiar, dtype=np.float64)
     if ((w < 0) | (w > 1)).any() or not np.isfinite(w).all():
         raise ValueError("How familiar a photo is must be between 0 and 1.")
@@ -390,7 +390,7 @@ def fit_by_scale(
     """Yours fitted so the scale of a shot is learned once, as one number per scale, and the
     embedding learns what makes a photo strong within its scale. Fitted as today, close
     shots (liked least) teach a direction toward "close" that ranks every detail down,
-    macros (liked often) with them (audit plan S5, 7 November 2026).
+    macros (liked often) with them (7 November 2026).
 
     The embedding's weights are held back by ``l2`` and the offsets are not, so added as
     they are the offsets would rank by scale alone. A slope for each and a bias, fitted on

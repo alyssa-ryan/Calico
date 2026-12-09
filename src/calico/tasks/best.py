@@ -209,7 +209,7 @@ class BestTask(Task[BestOptions]):
             )
         # Variety chooses the set, but the list is read top down: in MMR's greedy order a later
         # pick can be stronger than an earlier one, so "until it stops being good" would be
-        # scrolling down an order of variety (10 November 2026 audit, B-4). Ties break by path.
+        # scrolling down an order of variety (10 November 2026 audit). Ties break by path.
         order = sorted(order, key=lambda o: (-float(scores[reps[o][0]]), reps[o][0]))
 
         learned = frozenset() if taste is None else frozenset(taste.weights.places)

@@ -229,7 +229,7 @@ def test_collections_add_takes_the_deepest_place_and_folders_that_are_not_places
     result = invoke(
         "collections",
         "add",
-        "travel",
+        "family",
         tmp_path / "p",
         "--location-depth",
         "2",

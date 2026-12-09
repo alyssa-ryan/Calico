@@ -32,7 +32,7 @@ same-place pairs taken more than 2 hours apart, one of them without a camera: at
 more, 19 of 20 in a fresh sample were one frame edited (the miss: two frames of one
 facade, 9 hours apart); between 0.40 and 0.50 about 6 in 20 were still edits (heavy
 crops), but as many were the view shot again, so a lower line trades one mistake for the
-other. All 36 such pairs with a camera on both (October 2026, EXPLORE): 29 were the view
+other. All 36 such pairs with a camera on both (October 2026, one collection): 29 were the view
 shot again (14 of them probably one visit, two cameras' clocks about 5 hours apart), 6
 were edits that kept the camera but not the date, which this does not catch, and 1 was
 two black frames."""

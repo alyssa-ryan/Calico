@@ -416,7 +416,7 @@ def create_app(  # noqa: PLR0915 - one closure per route keeps the wiring in one
     def collection_of(path: Path) -> CollectionConfig:
         """The collection whose root contains ``path`` spelt as the disk spells it (another
         case, NFD, a link: ``calico.paths``), else 403. A NUL byte, which no file name can
-        hold, is a 422 rather than the server's error (audit A06-3)."""
+        hold, is a 422 rather than the server's error."""
         if "\0" in str(path):
             raise HTTPException(422, "A path cannot contain a NUL character.")
         real = normalise(path)

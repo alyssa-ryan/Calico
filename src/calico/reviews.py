@@ -1,11 +1,11 @@
 """Which review each answer belongs to, and every rule that reads ratings, in one place.
 
-A rating belongs to one review: ``(use, scope, subject)`` (owner decision 1 in
-``docs/audits/2026-10-28-plan.md``). A label set's photos are reviewed as the set's use
-(``describe`` scoped by its text, ``same_view`` by its reference, the rest unscoped); a story
-as ``story``, a photo within it as ``story_fit``; a 👍/👎 on a result as ``result``, scoped by
-the run's task and template. The newest answer to a review is its rating, so a photo rated
-in two taste sessions has one taste rating, the later one, shown on both sessions' pages.
+A rating belongs to one review: ``(use, scope, subject)``. A label set's photos are reviewed
+as the set's use (``describe`` scoped by its text, ``same_view`` by its reference, the rest
+unscoped); a story as ``story``, a photo within it as ``story_fit``; a 👍/👎 on a result as
+``result``, scoped by the run's task and template. The newest answer to a review is its
+rating, so a photo rated in two taste sessions has one taste rating, the later one, shown on
+both sessions' pages.
 
 ``Ratings`` writes answers to the journal and looks ratings up. Label set files are now
 write-once session definitions: what was sampled and what showed it.
@@ -49,7 +49,7 @@ TASTE_RULE = (
     "each photo's newest clear answer (like or don't like) across taste sessions, Compare "
     "Strongest and 👍/👎 on Strongest results; not sure is left out"
 )
-"""How Yours gets one label per photo from several use cases (owner decision Q1)."""
+"""How Yours gets one label per photo from several use cases."""
 
 
 def use_of(label_set: LabelSet) -> Use:
@@ -168,7 +168,7 @@ class TasteLabels:
 
 def reviewed(current: Current, use: Use) -> set[str]:
     """The photos with a standing answer for ``use``: what a new session of it leaves out,
-    so a second session at a place asks about other photos (audit A05-5). For taste, every
+    so a second session at a place asks about other photos. For taste, every
     answer the taste rule reads (``TASTE_RULE``); not sure is an answer too."""
     reads = _for_taste if use == "taste" else lambda a: a.use == use
     return {a.subject[0] for a in current.values() if a.value is not None and reads(a)}

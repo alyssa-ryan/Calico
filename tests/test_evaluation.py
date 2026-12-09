@@ -1971,19 +1971,19 @@ def test_today_s_way_with_other_options_is_judged_against_today_too() -> None:
     assert all(s.auc["distinct_weight=0.3"] == 1.0 for s in report.sessions)
 
 
-def explored_and_travelled() -> list[TastePhoto]:
-    """Five places of one kind (EXPLORE), close together in the embedding, where what you
-    like lies along an axis Yours can learn; and three trips (TRAVEL), each somewhere no
+def local_and_abroad() -> list[TastePhoto]:
+    """Five places of one kind (LOCAL), close together in the embedding, where what you
+    like lies along an axis Yours can learn; and three trips (ABROAD), each somewhere no
     rating is, where what you like is what General sees."""
     rng = np.random.default_rng(0)
     out = []
-    places = [(f"Mill {i}", "EXPLORE", 0) for i in range(5)]
-    places += [(f"Trip {i}", "TRAVEL", 3 + i) for i in range(3)]
+    places = [(f"Mill {i}", "LOCAL", 0) for i in range(5)]
+    places += [(f"Trip {i}", "ABROAD", 3 + i) for i in range(3)]
     for place, collection, axis in places:
         x = 0.4 * rng.normal(size=(60, 8))
         x[:, axis] += 1.5
         general = rng.normal(size=60)
-        if collection == "EXPLORE":
+        if collection == "LOCAL":
             liked = x[:, 2] + 0.3 * general > 0
         else:
             liked = general + 0.3 * rng.normal(size=60) > 0
@@ -2007,7 +2007,7 @@ def test_leaning_on_general_where_yours_has_seen_little_helps_on_trips() -> None
     """S6: Yours learned from abandoned places knows little about a trip somewhere new, so
     there it leans on General; where its ratings are typical it is Yours, as today."""
     report = measure_taste(
-        explored_and_travelled(),
+        local_and_abroad(),
         feature="clip@1",
         quality_weight=0.0,
         resamples=100,
@@ -2016,10 +2016,10 @@ def test_leaning_on_general_where_yours_has_seen_little_helps_on_trips() -> None
     assert report.fit == "leaning"
     assert report.fitted is not None
     by = dict(report.fitted_by_collection)
-    assert set(by) == {"EXPLORE", "TRAVEL"}
-    assert by["TRAVEL"].difference.value > 0.1
-    assert abs(by["EXPLORE"].difference.value) < 0.05
-    assert by["TRAVEL"].difference.places == 3
+    assert set(by) == {"LOCAL", "ABROAD"}
+    assert by["ABROAD"].difference.value > 0.1
+    assert abs(by["LOCAL"].difference.value) < 0.05
+    assert by["ABROAD"].difference.places == 3
     rows = {r.location: r for r in report.rows}
     assert rows["Trip 0"].leaned > 0.5 > rows["Mill 0"].leaned
     assert rows["Trip 0"].fitted_strength > rows["Trip 0"].yours_strength
@@ -2027,17 +2027,17 @@ def test_leaning_on_general_where_yours_has_seen_little_helps_on_trips() -> None
 
 def test_a_candidate_general_is_shown_by_collection_too() -> None:
     """A General kept for trips must not cost the abandoned places (the bar's rule)."""
-    photos = explored_and_travelled()
+    photos = local_and_abroad()
     better = [
         dataclasses.replace(
-            p, candidate_general=7.0 if p.liked and p.collection == "TRAVEL" else 3.0
+            p, candidate_general=7.0 if p.liked and p.collection == "ABROAD" else 3.0
         )
         for p in photos
     ]
     report = measure_taste(better, feature="clip@1", quality_weight=0.0, resamples=100)
     by = dict(report.candidate_general_by_collection)
-    assert set(by) == {"EXPLORE", "TRAVEL"}
-    assert by["TRAVEL"].difference.value > by["EXPLORE"].difference.value
+    assert set(by) == {"LOCAL", "ABROAD"}
+    assert by["ABROAD"].difference.value > by["LOCAL"].difference.value
     plain = measure_taste(photos, feature="clip@1", quality_weight=0.0, resamples=10)
     assert plain.candidate_general_by_collection == ()
 
@@ -2087,7 +2087,7 @@ def test_yours_fitted_on_pairs_among_first_picks_is_measured_against_todays_pair
 
 
 def test_another_fit_is_shown_place_by_place_and_by_collection_only_when_measured() -> None:
-    photos = explored_and_travelled()
+    photos = local_and_abroad()
     plain = measure_taste(photos, feature="clip@1", quality_weight=0.0, resamples=10)
     assert plain.fitted_by_collection == ()
     assert all(math.isnan(r.fitted_strength) and math.isnan(r.leaned) for r in plain.rows)
@@ -2098,7 +2098,7 @@ def test_another_fit_is_shown_place_by_place_and_by_collection_only_when_measure
         resamples=10,
         fit="centred",
     )
-    assert {name for name, _ in centred.fitted_by_collection} == {"EXPLORE", "TRAVEL"}
+    assert {name for name, _ in centred.fitted_by_collection} == {"LOCAL", "ABROAD"}
     assert all(not math.isnan(r.fitted_strength) and math.isnan(r.leaned) for r in centred.rows)
     one = [dataclasses.replace(p, collection="") for p in photos]
     alone = measure_taste(one, feature="clip@1", quality_weight=0.0, resamples=10, fit="leaning")

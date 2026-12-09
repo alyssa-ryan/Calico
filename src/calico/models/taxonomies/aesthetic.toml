@@ -24,7 +24,7 @@
 # phone snapshots and reference photos of objects and museum displays above portfolio-
 # worthy photos. One prompt for each. On 1,611 taste and Compare ratings at 32 places,
 # General's strength AUC 0.739 -> 0.777, +0.037 [0.005, 0.078]; each prompt alone gave
-# about +0.01 (eval taste --prompts, docs/experiments/aesthetic/measured/). A best of 41
+# about +0.01 (eval taste --prompts). A best of 41
 # settings tried, so checked once on the hold-out (4 places, 205 ratings): +0.002
 # [-0.030, 0.040], above zero but far smaller, so the size of the gain is not confirmed.
 description = "Photographic strength (zero-shot)"

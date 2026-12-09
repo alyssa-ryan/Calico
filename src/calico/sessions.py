@@ -851,7 +851,7 @@ class Sessions:
         (``label_compare(cross_fit=True)``) are reported apart too (``cross_fitted``), never
         mixed with the saved taste's. With ``min_bursts``, those of the first and that kind
         whose pool held fewer bursts are reported apart (``small``): no size is built in, and
-        the roadmap asks 100 of a place read for the bar."""
+        the bar is read at places of 100 or more."""
         held = self._held(only_holdout)
         reach = self._reach(held)
         rated = {s.set_id: labels for s, labels in self._labelled_sets("compare")}
@@ -1086,7 +1086,7 @@ class Sessions:
 
     def evaluate_view_geometry(self, *, only_holdout: bool = False) -> ViewGeometry:
         """Today's patch share against the share of its matches that sit in place
-        (``selection.patch_match.consistent_shares``, audit A10-7), on your labelled same
+        (``selection.patch_match.consistent_shares``), on your labelled same
         views: over every labelled photo, and where the share is least sure
         (``evaluation.GEOMETRY_BAND``). Each photo's patches are read once for both."""
         held = self._held(only_holdout)
@@ -1270,11 +1270,11 @@ class Sessions:
     ) -> Iterator[tuple[LabelSet, dict[str, int]]]:
         """Each label set of ``kinds`` (default: describe) with a rating standing, and those
         ratings by content key, newest set first. A review counts once, in the newest set
-        that asked it, so a photo rated again in a later session is not counted twice (audit
-        A05-5); a Compare Strongest photo counts once for each state of the taste that chose
+        that asked it, so a photo rated again in a later session is not counted twice; a
+        Compare Strongest photo counts once for each state of the taste that chose
         Yours's picks (it had learned the place, or not), since those are reported apart: a
         later session at a place the taste had learned must not take its photos from an
-        earlier one it had not (10 November 2026 audit, B-6)."""
+        earlier one it had not (10 November 2026 audit)."""
         current = self.engine.ratings.current()
         seen: set[tuple[Review, bool | None]] = set()
         for label_set in self.engine.labels.all():
@@ -1932,9 +1932,9 @@ class Sessions:
         next to them (files in common), nor copies of their photos: learned from every other
         rating but the hold-out's, for one search alone and never saved. At a place the saved
         taste has learned, this is the taste to judge: it is the saved taste's own recipe on
-        the ratings that tell nothing about the place, so the place is fresh to it (decision
-        0017). It is not the saved taste without a place: it learns from every current
-        rating, so it also holds what was rated since the saved one was trained."""
+        the ratings that tell nothing about the place, so the place is fresh to it. It is
+        not the saved taste without a place: it learns from every current rating, so it also
+        holds what was rated since the saved one was trained."""
         resolved = self.engine.validated_folders(folders)
         self.engine.indexer.index(resolved, progress=progress)
         places = set(self.engine.catalog.locations_under(resolved))
@@ -1957,7 +1957,7 @@ class Sessions:
         and what ``cross_fitted_taste`` shows a Compare session. What a probability means is
         read from what you said about the photos a taste showed first, at places it had not
         learned (``report``): those are the photos a pick is; read from the whole range it
-        overstates them (decision 0010). Where places are left out, theirs are not read."""
+        overstates them. Where places are left out, theirs are not read."""
         held = self._held(only_holdout=False)
         every = self._taste_photos(name, taste_labels(self.engine.ratings.current()))
         photos = taste_apart(every, {*held.places, *leave_out}).photos
@@ -2121,7 +2121,7 @@ class Sessions:
         ]
 
     def _held_filing(self, photos: Sequence[Photo]) -> tuple[dict[str, str], dict[str, str]]:
-        """What the hold-out reaches beyond a photo's first path (10 November 2026 audit, B-1):
+        """What the hold-out reaches beyond a photo's first path (10 November 2026 audit):
         the held-out place each frame is also filed under (that is its place, for the hold-out),
         and, for each location next to a held-out place, that place (it is grouped with it, as
         a second name for it is)."""
@@ -2207,7 +2207,7 @@ class Sessions:
 
     def _general_notes(self) -> tuple[str, ...]:
         """What General falls back on when measured against Yours: a constant compared with
-        a learned taste says nothing about either (audit A01-7)."""
+        a learned taste says nothing about either."""
         notes = []
         if self._aesthetic_model() is None:
             notes.append(
@@ -2230,7 +2230,7 @@ class Sessions:
         rated whole in a session, and stories with a 👍/👎 on a photo of a story result, are
         each re-scored from the evidence saved with them and their photos' embeddings
         (``evaluation.measure_stories``), and reported apart: a verdict on a story and a
-        thumb on one of its photos are different answers (audit A05-10)."""
+        thumb on one of its photos are different answers."""
         if variants is None:
             variants = list(itertools.product(STORY_TOO_ALIKE, STORY_VARIETY_WEIGHTS))
         current = self.engine.ratings.current()
@@ -2420,7 +2420,7 @@ class Sessions:
         and every story you ``finished`` (the file ``evaluate_finished_stories`` reads) is
         given every signal the story task reads of it over its own pool, ranked by
         ``template``; ``evaluation.learn_stories`` learns from them and judges each
-        session (audit A10-14). With ``swaps``, each finished story also makes
+        session. With ``swaps``, each finished story also makes
         ``STORY_SWAPS_PER_SIDE`` stories at each side by swapping that photo for another
         candidate, learned from as stories that don't work (``LEARNED_SWAPS``). Each of
         ``variants`` (story options) scores the session stories today's way with those
@@ -2701,7 +2701,7 @@ def _strength_note(report: TasteReport, plain: bool) -> str:
             "its whole pool: the file's numbers exist for those photos alone, and General and "
             "Yours are scored the same way. On the 10 November 2026 copy, General's strength "
             "read this way was about 0.03 higher among the photos a taste chose than as "
-            "Strongest ranks it (decision 0011), so this is the harder comparison for the scores."
+            "Strongest ranks it, so this is the harder comparison for the scores."
         )
     if report.pooled and report.pooled == places:
         return "Strength is scored over each location's whole pool, as Strongest ranks it."
@@ -2794,7 +2794,7 @@ BURSTS_STAGE = "collapse bursts"
 
 def _bursts_held(run: SelectionResult | None) -> int | None:
     """How many bursts the pool a Compare session's Yours run searched held, before one pick
-    per view: the size the roadmap asks 100 of a place read for the bar. None where the run
+    per view: the bar is read at places of 100 or more. None where the run
     cannot be read or has no such stage."""
     if run is None:
         return None

@@ -1,4 +1,4 @@
-"""Which ratings no tuning may see: the hold-out, drawn once (audit A10-3). Pure; no I/O.
+"""Which ratings no tuning may see: the hold-out, drawn once. Pure; no I/O.
 
 Every setting chosen on your ratings and then reported on the same ratings looks better
 than it is. So some places, same-view references and story sessions are set aside by a

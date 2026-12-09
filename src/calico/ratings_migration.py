@@ -2,7 +2,7 @@
 
 The label sets (``labels/*.json``) and the catalog's ``feedback`` table are read, never
 changed: nothing is deleted, and an older Calico still reads them as before. Each answer is
-written as its review's use (owner decision 1 in ``docs/audits/2026-10-28-plan.md``):
+written as its review's use:
 
 * a labelled photo in a set, as the set's use, at the set's ``created_at`` with
   ``approximate_time`` (sets never recorded when each photo was rated);
@@ -12,7 +12,7 @@ written as its review's use (owner decision 1 in ``docs/audits/2026-10-28-plan.m
   A run that cannot be read leaves the task unknown, and is counted.
 
 Answers are written oldest first, so the newest answer to a review is its rating: a later
-session's answer replaces an earlier session's (audit A05-1 had the oldest win). Each line
+session's answer replaces an earlier session's (the oldest once won). Each line
 names its ``source``. Before writing, the lines already in the journal are compared, so
 migrating again adds nothing, and a migration cut short resumes where it stopped.
 """

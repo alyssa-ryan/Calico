@@ -75,7 +75,7 @@ def test_a_folder_with_no_near_name_is_missing_or_not_mounted(tmp_path: Path) ->
         missing_folder(tmp_path / "Mill")
         == f"{tmp_path / 'Mill'} does not exist or is not mounted."
     )
-    unmounted = Path("/Volumes/No Such Drive For Calico/EXPLORE")
+    unmounted = Path("/Volumes/No Such Drive For Calico/Photos")
     assert missing_folder(unmounted) == f"{unmounted} does not exist or is not mounted."
 
 

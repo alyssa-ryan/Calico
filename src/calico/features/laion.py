@@ -3,9 +3,9 @@
 A head trained on about 240,000 human ratings (SAC, LOGOS and AVA) reads OpenAI's
 CLIP ViT-L/14 image embedding and gives a score from about 1 to 10. Today's General
 compares a ViT-B/16 embedding with a few text prompts, so its score is nearly a
-direction Yours can already learn (audit A10-4). This one is a different, larger
+direction Yours can already learn. This one is a different, larger
 embedding and a direction learned from ratings, a view of photos Calico does not have
-yet (audit A10-6). Measured with ``calico eval taste --aesthetic laion_aesthetic`` on
+yet. Measured with ``calico eval taste --aesthetic laion_aesthetic`` on
 542 ratings at 11 places (30 October 2026), General with it minus today's, by strength:
 +0.02 [-0.05, 0.12] at quality weight 0.35, and +0.05 [-0.03, 0.17] by the aesthetic
 alone. Again on 975 ratings at 20 places: +0.00 [-0.06, 0.07] at 0.35, and +0.03 [-0.05,
@@ -52,7 +52,7 @@ HEAD_URL = (
 HEAD_SHA256 = "21dd590f3ccdc646f0d53120778b296013b096a035a2718c9cb0d511bff0f1e0"
 FETCH_TRIES = 3
 """Tries at fetching the head: one read timing out failed a CI run (8 November 2026; 10
-November 2026 audit, B-11), and a second or third try usually succeeds."""
+November 2026 audit), and a second or third try usually succeeds."""
 FETCH_WAIT = 5.0
 """Seconds to wait after the first failed try, twice as long after the second."""
 _LINEAR = (0, 2, 4, 6, 7)

@@ -6,7 +6,7 @@ learned (``measure_taste``'s forecasts) about the photos a taste showed first sa
 liked what it gave each probability: one slope and one bias on its logit (Platt scaling). Two
 numbers, because a few hundred answers would bend any freer curve to chance. Leaving one place
 out, on 1,067 first picks at 46 places (10 November 2026), it scored a log loss of 0.469 against
-0.534 for Yours's own probability and 0.537 for the liked share alone (decision 0010).
+0.534 for Yours's own probability and 0.537 for the liked share alone.
 
 Pure: forecasts in, two numbers out. ``calico.trained`` keeps them with the taste they were read
 for.

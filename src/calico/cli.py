@@ -155,7 +155,7 @@ BACKUP_STALE_DAYS = 30
 """Days after which calico doctor says to back up again."""
 BACKUP_STALE_ANSWERS = 300
 """Ratings made since the last backup after which calico doctor says to back up again, as
-well: about an evening's rating, which cannot be recomputed (10 November 2026 audit, DT-1;
+well: about an evening's rating, which cannot be recomputed (10 November 2026 audit:
 a backup 12 days old had missed 39.5% of the ratings)."""
 MAX_EXPLAINED = 10
 MAX_FAILURES_SHOWN = 10
@@ -263,7 +263,7 @@ def main(
 
 @collections_app.command("add")
 def collections_add(
-    name: Annotated[str, typer.Argument(help="Short name, e.g. 'explore'.")],
+    name: Annotated[str, typer.Argument(help="Short name, e.g. 'family'.")],
     root: Annotated[Path, typer.Argument(help="Folder holding the photos (must exist).")],
     *,
     location_depth: Annotated[
@@ -1773,7 +1773,7 @@ def eval_disagreements(
 ) -> None:
     """Which rated photos General and Yours rank furthest apart, and which one you sided
     with: what Yours sees that General misses, and General's picks that are not portfolio
-    worthy (audit plan S5). Each place is judged by a Yours that never learned from it.
+    worthy. Each place is judged by a Yours that never learned from it.
     """
     with Engine.open() as engine:
         settings = engine.settings
@@ -1981,8 +1981,8 @@ def eval_compare(
             "--min-bursts",
             min=1,
             help="Report apart the places whose pool held fewer bursts than this (the number "
-            "of distinct moments before one pick per view, shown in the table). The roadmap "
-            "reads the bar at places of 100 or more; no size is built in.",
+            "of distinct moments before one pick per view, shown in the table). The bar "
+            "is read at places of 100 or more; no size is built in.",
         ),
     ] = None,
 ) -> None:
@@ -3834,7 +3834,7 @@ def eval_same_view(  # noqa: PLR0917
 
 
 def _eval_view_geometry(*, holdout: bool, as_json: bool) -> None:
-    """``eval same-view --geometry``: matches in place against today's share (A10-7)."""
+    """``eval same-view --geometry``: matches in place against today's share."""
     with Engine.open(load_settings()) as engine:
         sessions = Sessions(engine)
         measured = sessions.evaluate_view_geometry(only_holdout=holdout)

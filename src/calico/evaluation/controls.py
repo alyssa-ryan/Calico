@@ -4,8 +4,8 @@ sessions without saying so. Pure; no I/O.
 The bar (90% of a taste's first 30 liked) sits under how consistent you are: a photo that
 deserves a like does not always get one, and a perfect ranker could not beat that. A first
 estimate from 30 photos answered twice put the ceiling between 83% and 93%, which the bar sits
-inside; about 250 independent photos would tell above 90% from below (10 November 2026 audit,
-BR-5, BR-6). The pool also separates your drift from a location's difficulty: the same photos
+inside; about 250 independent photos would tell above 90% from below (10 November 2026
+audit). The pool also separates your drift from a location's difficulty: the same photos
 asked over weeks cannot get harder. Each session asks ``CONTROLS_PER_SESSION`` of the pool, the
 least asked first, so no photo is asked twice in a few days and none is remembered from the last
 session. Their answers are kept apart: they never train Yours nor count in any share.

@@ -4,8 +4,7 @@ A rating belongs to one review: the question asked (``use``), what else makes tw
 the same (``scope``: the text for "describe", the reference for "same_view", the run's task
 and template for 👍/👎 on a result), and what was judged (``subject``). The newest answer to
 a review is its rating; older answers to the same review are kept as history, and answers
-to other reviews of the same photo are never replaced (owner decision 1 in
-``docs/audits/2026-10-28-plan.md``).
+to other reviews of the same photo are never replaced.
 
 Why a journal and not the label files: an append cannot lose another process's answer,
 every answer keeps its own time, and the history is one folder to back up. A line is

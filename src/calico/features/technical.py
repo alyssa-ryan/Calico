@@ -89,7 +89,7 @@ class TechnicalExtractor:
     def __init__(self, *, noise_aware: bool = False) -> None:
         """``noise_aware`` (version 3, opt-in): take the noise off sharpness first. In a
         dark or flat frame noise dominates the Laplacian, so a dark, blurred, high-ISO
-        frame outscored a sharp one (audit R-05)."""
+        frame outscored a sharp one."""
         self.noise_aware = noise_aware
         self.version = "3" if noise_aware else "2"
 

@@ -5,7 +5,7 @@ photo, so a large place needs several GB for the length of the run. The file is 
 so a disk that fills mid-run would crash the process on a page write rather than raise;
 the space is checked before the file is made. A folder is named by the process that
 made it, so one left behind by a Calico that was killed (``kill``, launchd, power loss:
-nothing removes it then) is swept by the next one to start. Audit 28 October 2026, A01-9.
+nothing removes it then) is swept by the next one to start.
 """
 
 from __future__ import annotations

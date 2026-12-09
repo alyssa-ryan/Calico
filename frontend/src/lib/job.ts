@@ -38,7 +38,7 @@ export type Outcome = { open: string } | { failed: string } | null;
 /**
  * What a page waiting on ``job`` does next: open what it made, show why it failed, or keep
  * waiting (null). A job that finished with nothing to open is a failure, or the page would
- * show "Done" at 100% for good (audit A08-6, A08-16).
+ * show "Done" at 100% for good.
  */
 export function jobOutcome(job: JobStatus | undefined, made: "run_id" | "label_set_id"): Outcome {
   if (job?.status === "error") return { failed: job.error ?? "Something went wrong." };

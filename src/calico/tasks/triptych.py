@@ -242,7 +242,7 @@ class TriptychOptions(TaskOptions):
     27%, 0.90 and up 18%; 174 had a pair at 0.85 or more. 5 of the 28 you finished have
     one (I at 0.98), so it weighs against such a pair rather than forbidding it. It counts
     in the companions' shortlist too, or that would offer only the anchor's look-alikes.
-    At 0.15 (31 October 2026, ``docs/decisions/0004``): rated stories +0.04 [-0.03, 0.11]
+    At 0.15 (31 October 2026): rated stories +0.04 [-0.03, 0.11]
     against today's (15 sessions, 342 stories), finished stories over swaps 0.74 to 0.74
     (-0.00 [-0.02, 0.01]), only E and N lower. 0.3 was no better on rated stories and cost
     E more."""
@@ -289,7 +289,7 @@ class TriptychOptions(TaskOptions):
     def _lines_fall_somewhere(self) -> TriptychOptions:
         """Variety falls from ``too_alike`` to 0 at ``max_similarity``, and distinct from
         ``distinct_from`` to ``distinct_until``: with the first at or above the second there
-        is nothing to fall over, and either was 1 for every story (audit A03-3)."""
+        is nothing to fall over, and either was 1 for every story."""
         for start, end in (("too_alike", "max_similarity"), ("distinct_from", "distinct_until")):
             if getattr(self, start) >= getattr(self, end):
                 raise ValueError(
@@ -1186,7 +1186,7 @@ def _build(ctx: TaskContext, name: Connection, rows: _Rows) -> _Conn | None:
 
 def _finite(ctx: TaskContext, what: str, matrix: NDArray[np.floating]) -> NDArray[np.float32]:
     """``matrix`` with each row that is not all finite numbers set to 0, saying how many:
-    such a photo connects to nothing, so it can never be in a story (audit A03-16)."""
+    such a photo connects to nothing, so it can never be in a story."""
     bad = ~np.isfinite(matrix).all(axis=1)
     if not bad.any():
         return matrix.astype(np.float32, copy=False)

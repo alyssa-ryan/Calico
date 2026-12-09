@@ -348,7 +348,7 @@ def _timeline(
             stage.count_out = len(reps)
     else:
         reps = [(i, []) for i in range(len(keep))]
-    kept = score[keep]  # once, not per comparison: 60,000 kept photos took 2 s (A03-14)
+    kept = score[keep]  # once, not per comparison: 60,000 kept photos took 2 s
     chosen = sorted(reps, key=lambda r: (-float(kept[r[0]]), r[0]))[: ctx.limit]
     if len(reps) > len(chosen):
         trace.note(f"{len(reps) - len(chosen)} more photos matched; raise How many to see them.")

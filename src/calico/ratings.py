@@ -7,7 +7,7 @@ rated several times gets the mean. They are noisy (several scales, rated over
 months, mostly photos a gallery had already chosen), so they are used to
 *measure* how well a score agrees with you, within each location, before anything
 is trained on them. Pure functions, apart from ``read_legacy``, which reads the file and
-says what is wrong with one it cannot use (audit A07-5), rather than finding no ratings.
+says what is wrong with one it cannot use, rather than finding no ratings.
 """
 
 from __future__ import annotations

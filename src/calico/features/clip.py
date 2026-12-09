@@ -3,8 +3,8 @@
 CLIP is the main embedding (same view, stories, kinds of shot). SigLIP reads
 "Describe it": on labelled searches it ranked better (AUC 0.81 -> 0.86), and,
 trained to say yes or no to each image and text, it can tell a clear match.
-``clip_large`` (ViT-L/14) is a larger CLIP measured as a judge for the tastes
-(roadmap, "ViT-L/14, planned"); nothing computes it for every photo yet.
+``clip_large`` (ViT-L/14) is a larger CLIP measured as a judge for the tastes;
+nothing computes it for every photo yet.
 
 torch/open_clip are imported inside ``__init__`` so that merely listing
 extractors never loads PyTorch, and so the missing-extra error is actionable.

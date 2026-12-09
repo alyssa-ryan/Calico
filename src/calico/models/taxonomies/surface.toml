@@ -2,7 +2,7 @@
 # triptych "surface" connection (two photos connect when their distributions over
 # these labels are similar). `plain` is where a photo with no telling surface goes,
 # so it is not spread across the materials. Checked by eye with CLIP, top 8 of 4,000
-# EXPLORE photos per label (October 2026): 6-8 right for each (docs/features.md).
+# photos of one collection per label (October 2026): 6-8 right for each.
 description = "Surfaces: materials and how they have aged"
 version = "1"
 

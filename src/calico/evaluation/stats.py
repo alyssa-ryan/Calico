@@ -1,7 +1,7 @@
 """How far a measurement could move: intervals by place. Pure functions; no I/O.
 
 Ratings cluster by place: photos of one place look alike and are rated in one sitting, so
-treating them as independent makes every number look surer than it is (audit A10-3). An
+treating them as independent makes every number look surer than it is. An
 interval here resamples the *places* (or searches, references, sessions: the ``unit``),
 then the photos within each place drawn, and recomputes the metric on each resample. The
 interval is the middle 95% of those values.

@@ -716,7 +716,8 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         line(sandbox_denies(REAL_HOME), f"sandbox refuses the real home {REAL_HOME}")
         splits = guard.LOOP / "splits"
         journal = sorted((home / "ratings").glob("*.jsonl"))[:1]
-        for hidden in (*journal, splits / "validation", splits / "locked"):
+        sealed = (guard.SEALED_GIT, *(REPO / p for p in guard.sealed_paths()))
+        for hidden in dict.fromkeys((*journal, splits / "validation", splits / "locked", *sealed)):
             if hidden.exists():
                 line(sandbox_denies(hidden), f"a script cannot read {hidden.relative_to(REPO)}")
         ratings = splits / "validation" / guard.TRAINING_FILE

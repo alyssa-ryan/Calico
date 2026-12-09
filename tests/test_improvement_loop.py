@@ -368,6 +368,26 @@ def test_an_ordinary_script_reads_no_rating_and_no_tier_but_dev() -> None:
     assert guard.tier_rules("dev", HOME, Path("/cache")).readable == ()
 
 
+@pytest.mark.parametrize("mode", guard.MODES)
+def test_the_sealed_store_and_every_sealed_path_are_denied_in_every_mode(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tier = (SPLITS / "validation").relative_to(guard.REPO).as_posix()
+    monkeypatch.setattr(guard, "sealed_paths", lambda: ("docs/x/sealed.md", tier))
+    hidden = denied(mode)
+    assert {guard.REPO / ".sealed.git", guard.REPO / "docs" / "x" / "sealed.md"} <= hidden
+    assert (SPLITS / "validation" in hidden) is (mode in ("dev", "train"))
+
+
+def test_without_its_list_of_sealed_paths_the_guard_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".private.git").mkdir()
+    monkeypatch.setattr(guard, "REPO", tmp_path)
+    with pytest.raises(guard.Refused, match="restore it from the overlay"):
+        guard.tier_rules("dev", HOME, Path("/cache"))
+
+
 def test_the_harness_on_dev_reads_validations_photo_ratings_to_fit_yours_and_nothing_else() -> None:
     rules = guard.tier_rules("train", HOME, Path("/cache"))
     assert SPLITS / "validation" in rules.deny

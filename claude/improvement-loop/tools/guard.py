@@ -4,11 +4,15 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "scripts"))
+import public_check  # noqa: E402
+
 LOOP = REPO / "claude" / "improvement-loop"
 STATE = REPO / ".loop"
 WORK_BRANCH = "feat/improvement-loop"
@@ -18,6 +22,7 @@ TRACKS = ("strongest-general", "strongest-yours", "story-general", "story-yours"
 TIERS = ("dev", "validation", "locked")
 COAUTHOR = "LOOP_COAUTHOR"
 PRIVATE_GIT = REPO / ".private.git"
+SEALED_GIT = REPO / ".sealed.git"
 PRIVATE_REMOTE = "calico-private"
 PRIVATE_BRANCH = "main"
 PRIVATE_SCOPE = ("claude/improvement-loop/", "docs/")
@@ -136,11 +141,24 @@ class Rules:
     deny_files: tuple[tuple[Path, str], ...] = ()
 
 
+def sealed_paths() -> tuple[str, ...]:
+    try:
+        return public_check.sealed_paths(REPO)
+    except public_check.SealedListError as error:
+        raise Refused(str(error)) from error
+
+
 def tier_rules(mode: str, home: Path, cache: Path) -> Rules:
     if mode not in MODES:
         raise Refused(f"sandbox mode {mode!r} is not one of {MODES}")
     splits = LOOP / "splits"
-    deny = [REPO / ".git", PRIVATE_GIT]
+    tiers = (splits / "validation", splits / "locked")
+    deny = [REPO / ".git", PRIVATE_GIT, SEALED_GIT]
+    deny += [
+        path
+        for path in (REPO / p for p in sealed_paths())
+        if not any(path == t or t in path.parents for t in tiers)
+    ]
     readable: list[Path] = []
     files: list[tuple[Path, str]] = []
     if mode != "freeze":

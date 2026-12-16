@@ -78,6 +78,10 @@ sealed-verify: ## Check that calico-sealed holds every sealed file as it is here
 sealed-backup: ## Write the sealed store to a checked bundle in DIR (DIR=folder)
 	@scripts/sealed.sh backup "$(DIR)"
 
+.PHONY: accept-review
+accept-review: ## Read each waiting attempt's review and accept or decline it (owner only)
+	@$(UV) run --no-sync python claude/improvement-loop/tools/accept_review.py $(if $(ATTEMPT),--attempt "$(ATTEMPT)") $(if $(REVIEW),--review "$(REVIEW)")
+
 .PHONY: deploy-local
 deploy-local: ## Update this computer's running Calico from GitHub (REF=branch to try one; needs the private deploy script)
 	@if [ -x .private/deploy-local.sh ]; then .private/deploy-local.sh $(or $(REF),main); else echo "No deploy script in this checkout."; fi

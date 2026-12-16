@@ -30,8 +30,19 @@ REGISTER_FIELDS = (
     "worth_building_if",
     "validation_test",
     "pass_rule",
-    "review",
 )
+REVIEW_FIELDS = (
+    "review",
+    "review_sha256",
+    "receipt",
+    "prompt",
+    "attempt_sha256",
+    "trees",
+    "earlier_reviews",
+    "acknowledged",
+    "changes",
+)
+UNNEEDED_REVIEW_FIELDS = ("prompt", "changes")
 RECORD_FIELDS = ("id", "quick_result", "built", "validation", "guardrails", "decision", "reason")
 OPTIONAL = ("validation", "guardrails")
 BY_HAND = ("fail", "not-built")
@@ -64,13 +75,18 @@ def need(row: dict[str, Any], fields: tuple[str, ...], optional: tuple[str, ...]
         raise Refused(f"unknown fields {extra}; allowed {list(fields)}")
 
 
-def register(row: dict[str, Any], *, head: str) -> dict[str, Any]:
+def check_attempt(row: dict[str, Any]) -> None:
     need(row, REGISTER_FIELDS)
     if row["track"] not in TRACKS:
         raise Refused(f"track {row['track']!r} is not one of {TRACKS}")
+
+
+def register(row: dict[str, Any], *, review: dict[str, Any], head: str) -> dict[str, Any]:
+    check_attempt(row)
+    need(review, REVIEW_FIELDS, UNNEEDED_REVIEW_FIELDS)
     done = read(REGISTRATIONS)
     n = 1 + sum(1 for r in done if r["track"] == row["track"])
-    entry = {**row, "id": f"{row['track']}-{n:03d}", "at": stamp(), "head": head}
+    entry = {**row, **review, "id": f"{row['track']}-{n:03d}", "at": stamp(), "head": head}
     append(REGISTRATIONS, entry)
     return entry
 

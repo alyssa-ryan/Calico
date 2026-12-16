@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import guard
 import ledger
 import lock
+import receipts
 import reviews
 from guard import REAL_HOME, REPO, STATE, Refused, git
 
@@ -113,6 +114,16 @@ def uncommitted() -> list[str]:
     return sorted(f for f in changed_files() if f.startswith(WATCHED))
 
 
+def refuse_uncommitted(why: str) -> None:
+    changed = uncommitted()
+    if changed:
+        raise Refused(f"commit first: {why}, and these differ from it: {changed}")
+
+
+def trees() -> dict[str, str]:
+    return {folder: git("rev-parse", f"HEAD:{folder.rstrip('/')}").strip() for folder in WATCHED}
+
+
 def tools_sha256() -> str:
     digest = hashlib.sha256()
     tools = guard.LOOP / "tools"
@@ -166,14 +177,11 @@ def look(
     bad = ledger.verify_splits()
     if bad:
         raise Refused(f"the frozen splits changed ({bad}); no look until they are restored")
-    changed = uncommitted()
-    if changed:
-        raise Refused(
-            f"commit first: a look is tied to a commit, and these differ from it: {changed}"
-        )
+    refuse_uncommitted("a look is tied to a commit")
     kind = "null" if nulls else "look"
     n = 0 if nulls else ledger.may_look(track, tier, attempt, final=final)
     if not nulls and tier == "validation" and attempt:
+        receipts.refuse_look(attempt)
         lock.refuse_stale(
             registered=lock.at(ledger.registration(attempt)["head"]),
             ladder=ledger.ladder_measures(track, tier),
@@ -213,7 +221,11 @@ def look(
 
 def cmd_look(args: argparse.Namespace) -> int:
     out = look(args.track, "validation", args.attempt, args.config)
-    commit([rel(out), rel(ledger.LOOKS)], f"Loop: {args.track} validation look for {args.attempt}")
+    answers = changed_in([rel(receipts.DECISIONS)])
+    commit(
+        [rel(out), rel(ledger.LOOKS), *answers],
+        f"Loop: {args.track} validation look for {args.attempt}",
+    )
     say(rel(out))
     return 0
 
@@ -422,6 +434,11 @@ def changed_files() -> set[str]:
     return {f for f in files if not public_check.is_sealed(f, shut)}
 
 
+def changed_in(paths: list[str]) -> list[str]:
+    changed = changed_files()
+    return [p for p in paths if any(c == p or c.startswith(p + "/") for c in changed)]
+
+
 def split_private(paths: list[str]) -> tuple[list[str], list[str]]:
     private = guard.ignored(paths)
     if private and not guard.has_private():
@@ -582,25 +599,39 @@ def read_json(path: str) -> dict[str, Any]:
     return data
 
 
-def committed_as_is(path: str) -> bool:
-    public, _ = split_private([path])
-    run = git if public else guard.private_git
-    tracked = run("ls-files", "--", path, check=False).strip()
-    return bool(tracked) and not run("status", "--porcelain", "--", path, check=False).strip()
+def cmd_review_prompt(args: argparse.Namespace) -> int:
+    refuse_uncommitted("a review is of a commit's code and configs")
+    line = receipts.write_prompt(Path(args.file).read_bytes(), trees())
+    say(
+        f"Launch {reviews.CRITIC} with exactly the last line below as its prompt (no model, no "
+        "name), then `loop register` with --review and its agent id. Run this again before any "
+        "other launch, even after one that failed: each prompt lists the launches before it."
+    )
+    say(line)
+    return 0
+
+
+def acknowledgements(given: list[str]) -> dict[str, str]:
+    bad = [g for g in given if "=" not in g]
+    if bad:
+        raise Refused(f"{bad}: give --acknowledge as AGENT=WHAT it was")
+    return {agent.strip(): what.strip() for agent, _, what in (g.partition("=") for g in given)}
 
 
 def cmd_register(args: argparse.Namespace) -> int:
-    row = read_json(args.file)
-    review = str(row.get("review", ""))
-    found = REPO / review
-    reviews.refuse_unreviewed(
-        review,
-        found.read_text() if review and found.is_file() else None,
-        committed=bool(review) and committed_as_is(review),
+    refuse_uncommitted("a review is of a commit's code and configs")
+    raw = Path(args.file).read_bytes()
+    review = receipts.refuse_registration(
+        raw,
+        args.review,
+        trees=trees(),
+        acknowledge=acknowledgements(args.acknowledge),
+        changes=args.changes,
     )
     with unwritten_if_refused(ledger.REGISTRATIONS):
-        entry = ledger.register(row, head=head())
-        commit([rel(ledger.REGISTRATIONS)], f"Loop: register {entry['id']}")
+        entry = ledger.register(receipts.attempt(raw), review=review, head=head())
+        record = changed_in(receipts.files(entry))
+        commit([rel(ledger.REGISTRATIONS), *record], f"Loop: register {entry['id']}")
     say(json.dumps(entry, indent=1, ensure_ascii=False))
     return 0
 
@@ -621,7 +652,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     reports = ledger.reports_to_commit(row, changed=changed_files(), root=REPO)
     with unwritten_if_refused(ledger.LEDGER):
         entry = ledger.record(row, head=head(), registered_in=registered_in(str(row.get("id"))))
-        commit([rel(ledger.LEDGER), *reports], f"Loop: {entry['id']} {entry['decision']}")
+        answers = changed_in([rel(receipts.DECISIONS)])
+        commit([rel(ledger.LEDGER), *reports, *answers], f"Loop: {entry['id']} {entry['decision']}")
     say(json.dumps(entry, indent=1, ensure_ascii=False))
     return 0
 
@@ -762,8 +794,14 @@ def parser() -> argparse.ArgumentParser:
     m.add_argument("--no-push", action="store_true")
     m.add_argument("paths", nargs="+")
     m.set_defaults(func=cmd_commit)
+    rp = sub.add_parser("review-prompt")
+    rp.add_argument("file")
+    rp.set_defaults(func=cmd_review_prompt)
     r = sub.add_parser("register")
     r.add_argument("file")
+    r.add_argument("--review", required=True, help="the reviewer's agent id")
+    r.add_argument("--acknowledge", action="append", default=[], metavar="AGENT=WHAT")
+    r.add_argument("--changes", default="")
     r.set_defaults(func=cmd_register)
     d = sub.add_parser("record")
     d.add_argument("file")

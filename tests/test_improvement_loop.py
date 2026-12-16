@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -15,11 +16,13 @@ TOOLS = Path(__file__).resolve().parents[1] / "claude" / "improvement-loop" / "t
 sys.path.insert(0, str(TOOLS))
 
 import accept_review  # noqa: E402
+import configs  # noqa: E402
 import guard  # noqa: E402
 import ledger  # noqa: E402
 import list_answers  # noqa: E402
 import lock  # noqa: E402
 import loop  # noqa: E402
+import margins  # noqa: E402
 import public_check  # noqa: E402
 import receipts  # noqa: E402
 import review_prompt  # noqa: E402
@@ -38,9 +41,12 @@ def books(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("LEDGER", "ledger.jsonl"),
         ("LOOKS", "looks.jsonl"),
         ("BARS", "bars.jsonl"),
+        ("MARGINS", "margins.jsonl"),
+        ("VOIDS", "voids.txt"),
     ):
         monkeypatch.setattr(ledger, name, tmp_path / file)
     monkeypatch.setattr(ledger, "SPLITS", tmp_path / "splits")
+    monkeypatch.setattr(margins, "FILE", tmp_path / "fixed-margins.json")
     return tmp_path
 
 
@@ -57,9 +63,20 @@ RECORD: dict[str, Any] = {
 }
 
 
+CANDIDATE = f"claude/improvement-loop/tracks/{TRACK}/l2-300.toml"
+PINS: dict[str, Any] = {
+    "candidate": {"path": CANDIDATE, "options_sha256": "1" * 64},
+    "champion": "2" * 64,
+    "ladders": {"dev": "3" * 64, "validation": "4" * 64},
+    "rules": "5" * 64,
+    "measures": "6" * 64,
+}
+
+
 def registration(**over: Any) -> dict[str, Any]:
     row = {
         "track": TRACK,
+        "candidate": CANDIDATE,
         "hypothesis": "h",
         "change": "c",
         "quick_test": "q",
@@ -509,9 +526,9 @@ def test_shipped_drift_reads_both_files_of_every_track(track: str) -> None:
 
 
 def test_registration_numbers_attempts_per_track(books: Path) -> None:
-    first = ledger.register(registration(), review=RECORD, head="abc")
-    second = ledger.register(registration(), review=RECORD, head="abc")
-    other = ledger.register(registration(track="story-yours"), review=RECORD, head="abc")
+    first = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    second = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    other = ledger.register(registration(track="story-yours"), review=RECORD, pins=PINS, head="abc")
     assert (first["id"], second["id"], other["id"]) == (
         "strongest-yours-001",
         "strongest-yours-002",
@@ -521,18 +538,18 @@ def test_registration_numbers_attempts_per_track(books: Path) -> None:
 
 def test_registration_needs_every_field_and_nothing_else(books: Path) -> None:
     with pytest.raises(guard.Refused, match="missing"):
-        ledger.register(registration(pass_rule=""), review=RECORD, head="abc")
+        ledger.register(registration(pass_rule=""), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="unknown"):
-        ledger.register({**registration(), "extra": 1}, review=RECORD, head="abc")
+        ledger.register({**registration(), "extra": 1}, review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="track"):
-        ledger.register(registration(track="nope"), review=RECORD, head="abc")
+        ledger.register(registration(track="nope"), review=RECORD, pins=PINS, head="abc")
 
 
 def test_a_record_needs_a_registration_and_keeps_its_rule(books: Path) -> None:
     with pytest.raises(guard.Refused, match="never registered"):
         ledger.record(outcome("strongest-yours-001"), head="h", registered_in="r", decided=True)
     rule = "beat by 0.02"
-    reg = ledger.register(registration(pass_rule=rule), review=RECORD, head="abc")
+    reg = ledger.register(registration(pass_rule=rule), review=RECORD, pins=PINS, head="abc")
     row = ledger.record(outcome(reg["id"]), head="h", registered_in="r", decided=True)
     assert row["pass_rule"] == rule
     assert row["registered_in"] == "r"
@@ -541,7 +558,7 @@ def test_a_record_needs_a_registration_and_keeps_its_rule(books: Path) -> None:
 
 
 def test_an_attempt_is_recorded_once(books: Path) -> None:
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     ledger.record(by_hand(reg["id"]), head="h", registered_in="r")
     with pytest.raises(guard.Refused, match="already"):
         ledger.record(by_hand(reg["id"]), head="h", registered_in="r")
@@ -550,24 +567,24 @@ def test_an_attempt_is_recorded_once(books: Path) -> None:
 @pytest.mark.parametrize("decision", ["pass", "partial"])
 def test_a_session_cannot_write_a_pass_by_hand(books: Path, decision: str) -> None:
     """Whether a change passed is computed from its look (`loop decide`), never typed."""
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="loop decide"):
         ledger.record(outcome(reg["id"], decision=decision), head="h", registered_in="r")
 
 
 def test_a_looked_at_attempt_is_not_closed_by_hand(books: Path) -> None:
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="loop decide"):
         ledger.record(outcome(reg["id"], decision="fail"), head="h", registered_in="r")
 
 
 def test_a_quick_test_that_fails_is_recorded_without_a_look(books: Path) -> None:
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     row = ledger.record(
         by_hand(reg["id"], decision="not-built", built=False), head="h", registered_in="r"
     )
     assert row["validation"] is None
-    other = ledger.register(registration(), review=RECORD, head="abc")
+    other = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="not-built"):
         ledger.record(by_hand(other["id"], decision="not-built"), head="h", registered_in="r")
 
@@ -582,12 +599,12 @@ def test_validation_looks_stop_at_the_budget(books: Path) -> None:
     with pytest.raises(guard.Refused, match="registered"):
         ledger.may_look(TRACK, "validation", None)
     for _ in range(2):
-        reg = ledger.register(registration(), review=RECORD, head="abc")
+        reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
         n = ledger.may_look(TRACK, "validation", reg["id"])
         ledger.log_look(
             {"track": TRACK, "tier": "validation", "epoch": 1, "n": n, "attempt": reg["id"]}
         )
-    third = ledger.register(registration(), review=RECORD, head="abc")
+    third = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="budget"):
         ledger.may_look(TRACK, "validation", third["id"])
     ledger.bar({"track": TRACK, "name": "validation_epoch", "value": 2, "reason": "refresh"})
@@ -597,22 +614,22 @@ def test_validation_looks_stop_at_the_budget(books: Path) -> None:
 def test_an_attempt_looks_once_and_only_while_open(books: Path) -> None:
     ledger.bar({"track": TRACK, "name": "validation_looks", "value": 9, "reason": "r"})
     with_ladder()
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     ledger.log_look({"track": TRACK, "tier": "validation", "attempt": reg["id"]})
     with pytest.raises(guard.Refused, match="new registration"):
         ledger.may_look(TRACK, "validation", reg["id"])
-    closed = ledger.register(registration(), review=RECORD, head="abc")
+    closed = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     ledger.record(by_hand(closed["id"]), head="h", registered_in="r")
     with pytest.raises(guard.Refused, match="no ledger row"):
         ledger.may_look(TRACK, "validation", closed["id"])
-    other = ledger.register(registration(track="story-yours"), review=RECORD, head="abc")
+    other = ledger.register(registration(track="story-yours"), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="this track"):
         ledger.may_look(TRACK, "validation", other["id"])
 
 
 def test_no_look_before_the_track_has_its_nulls(books: Path) -> None:
     ledger.bar({"track": TRACK, "name": "validation_looks", "value": 9, "reason": "r"})
-    reg = ledger.register(registration(), review=RECORD, head="abc")
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
     with pytest.raises(guard.Refused, match="loop null"):
         ledger.may_look(TRACK, "validation", reg["id"])
 
@@ -633,7 +650,7 @@ def test_the_locked_test_opens_after_enough_accepted_changes(books: Path) -> Non
     with pytest.raises(guard.Refused, match="locked"):
         ledger.may_look(TRACK, "locked", None)
     for _ in range(2):
-        reg = ledger.register(registration(), review=RECORD, head="abc")
+        reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
         ledger.record(outcome(reg["id"]), head="h", registered_in="r", decided=True)
     assert ledger.may_look(TRACK, "locked", None) == 1
     ledger.log_look({"track": TRACK, "tier": "locked"})
@@ -821,195 +838,424 @@ def test_made_up_splits_have_every_tier_and_track_file_of_the_real_ones(tmp_path
         assert {r["place"] for r in ratings} <= {p for p, t in places.items() if t == tier}
 
 
+def rung(
+    sigma: float,
+    overlap: float,
+    sd: dict[str, float],
+    *,
+    centred: dict[str, float] | None = None,
+    nulls: int = 8,
+    units: int = 5,
+) -> dict[str, Any]:
+    return {
+        "sigma": sigma,
+        "overlap": overlap,
+        "nulls": nulls,
+        "sd": dict(sd),
+        "sd_centred": sd if centred is None else centred,
+        "se": dict.fromkeys(sd, 0.0),
+        "units": dict.fromkeys(sd, units),
+    }
+
+
+def measured(difference: float, low: float, high: float, se: float = 0.0) -> dict[str, Any]:
+    return {
+        "difference": difference,
+        "interval_90": [low, high],
+        "interval_99": [low, high],
+        "se": se,
+        "units": 5,
+    }
+
+
+HELD = measured(0.0, -0.01, 0.01)
+SECONDS = {"champion": 10.0, "candidate": 10.0}
+
 LADDER = [
-    {"sigma": 0.1, "overlap": 0.9, "sd": {"precision": 0.005, "repeat_excess": 0.01}},
-    {"sigma": 0.5, "overlap": 0.6, "sd": {"precision": 0.02, "repeat_excess": 0.02}},
+    rung(0.1, 0.9, {"auc_within": 0.005, "precision": 0.005, "repeat_excess": 0.01}),
+    rung(0.5, 0.6, {"auc_within": 0.02, "precision": 0.02, "repeat_excess": 0.02}),
 ]
 
 
-def measured(difference: float, low: float, high: float) -> dict[str, Any]:
-    return {"difference": difference, "interval_90": [low, high], "interval_99": [low, high]}
-
-
-def strongest(precision: dict[str, Any], **over: Any) -> dict[str, Any]:
+def strongest(auc: dict[str, Any], **over: Any) -> dict[str, Any]:
     paired = {
-        "precision": precision,
-        "repeat_excess": measured(0.0, -0.01, 0.01),
-        "seconds": {"champion": 10.0, "candidate": 10.0},
-        "overlap": 0.62,
+        "auc_within": auc,
+        "precision": HELD,
+        "repeat_excess": HELD,
+        "seconds": SECONDS,
+        "overlap": 0.6,
     }
     return {**paired, **over}
 
 
+def decided(track: str, paired: dict[str, Any], rungs: list[dict[str, Any]], **over: Any) -> Any:
+    return verdict.decide(track, paired, rungs, **{"tier": "validation", **over})
+
+
+def check(found: dict[str, Any], kind: str, measure: str) -> dict[str, Any]:
+    (one,) = [c for c in found["checks"] if c["check"] == kind and c.get("measure") == measure]
+    return dict(one)
+
+
 def test_a_gain_passes_when_it_clears_the_null_of_its_own_size_and_zero() -> None:
     """The bar is twice what a meaningless change moving as many picks does: 2 x 0.02."""
-    got = verdict.decide(TRACK, strongest(measured(0.05, 0.01, 0.09)), LADDER)
+    got = decided(TRACK, strongest(measured(0.05, 0.01, 0.09)), LADDER)
     assert got["decision"] == "pass"
-    assert got["rung"]["sigma"] == 0.5
-    assert got["checks"][0]["bar"] == pytest.approx(0.04)
+    gain = check(got, "gain", "auc_within")
+    assert gain["bar"] == pytest.approx(0.04)
+    assert gain["rungs"] == [{"sigma": 0.5, "overlap": 0.6}]
 
 
 def test_the_same_gain_fails_the_bar_of_a_change_that_moves_more_picks() -> None:
-    small = strongest(measured(0.015, 0.005, 0.03), overlap=0.92)
-    assert verdict.decide(TRACK, small, LADDER)["decision"] == "pass"
-    assert verdict.decide(TRACK, {**small, "overlap": 0.6}, LADDER)["decision"] == "partial"
+    small = strongest(measured(0.015, 0.005, 0.03), overlap=0.9)
+    assert decided(TRACK, small, LADDER)["decision"] == "pass"
+    assert decided(TRACK, {**small, "overlap": 0.6}, LADDER)["decision"] == "partial"
 
 
 def test_a_gain_whose_interval_reaches_zero_is_partial() -> None:
-    got = verdict.decide(TRACK, strongest(measured(0.05, -0.01, 0.11)), LADDER)
+    got = decided(TRACK, strongest(measured(0.05, -0.01, 0.11)), LADDER)
     assert got["decision"] == "partial"
 
 
 @pytest.mark.parametrize(
     "over",
     [
+        {"precision": measured(-0.05, -0.07, -0.03)},
         {"repeat_excess": measured(0.05, 0.03, 0.07)},
         {"seconds": {"champion": 10.0, "candidate": 16.0}},
         {"precision:place@12": measured(-0.2, -0.3, -0.1)},
     ],
 )
 def test_a_gain_with_a_guardrail_broken_fails(over: dict[str, Any]) -> None:
-    got = verdict.decide(TRACK, strongest(measured(0.05, 0.01, 0.09), **over), LADDER)
+    got = decided(TRACK, strongest(measured(0.05, 0.01, 0.09), **over), LADDER)
     assert got["decision"] == "fail"
 
 
 def test_no_change_is_a_fail() -> None:
-    got = verdict.decide(TRACK, strongest(measured(0.0, 0.0, 0.0), overlap=1.0), LADDER)
+    got = decided(TRACK, strongest(measured(0.0, 0.0, 0.0), overlap=0.9), LADDER)
     assert got["decision"] == "fail"
 
 
+def test_strongest_yours_does_not_pass_on_precision_alone() -> None:
+    got = decided(TRACK, strongest(HELD, precision=measured(0.09, 0.05, 0.13)), LADDER)
+    assert got["decision"] == "fail"
+    assert [c["measure"] for c in got["checks"] if c["check"] == "gain"] == ["auc_within"]
+
+
+def test_the_gain_within_places_reads_the_nulls_about_their_mean_and_its_own_error() -> None:
+    spread = {"auc_within": 0.5, "precision": 0.02, "repeat_excess": 0.02}
+    rungs = [rung(0.5, 0.6, spread, centred={**spread, "auc_within": 0.03})]
+    got = decided(TRACK, strongest(measured(0.11, 0.02, 0.2, se=0.04)), rungs)
+    assert check(got, "gain", "auc_within")["bar"] == pytest.approx(2 * 0.05)
+    assert got["decision"] == "pass"
+
+
+def test_a_guard_within_places_reads_the_nulls_alone_never_the_candidates_error() -> None:
+    """A fall at one place raises the candidate's own error as fast as the fall."""
+    spread = {"auc_within": 0.5, "precision": 0.02, "repeat_excess": 0.02}
+    rungs = [rung(0.5, 0.6, spread, centred={**spread, "auc_within": 0.03})]
+    got = decided(TRACK, strongest(measured(-0.07, -0.2, 0.06, se=0.07)), rungs)
+    assert check(got, "not worse", "auc_within")["bar"] == pytest.approx(-0.06)
+    rungs[0]["se"]["auc_within"] = 0.04
+    got = decided(TRACK, strongest(measured(-0.07, -0.2, 0.06, se=0.07)), rungs)
+    assert check(got, "not worse", "auc_within")["bar"] == pytest.approx(-0.08)
+
+
+@pytest.mark.parametrize(
+    ("overlap", "spread", "sigmas"),
+    [(0.75, 0.01, [0.5, 0.1]), (0.9, 0.005, [0.1]), (0.6, 0.02, [0.5])],
+)
+def test_a_spread_is_read_between_the_rungs_either_side(
+    overlap: float, spread: float, sigmas: list[float]
+) -> None:
+    got = verdict.spread(LADDER, "precision", overlap)
+    assert got.value == pytest.approx(spread)
+    assert [r["sigma"] for r in got.rungs] == sigmas
+
+
+def test_a_spread_of_nothing_is_read_in_a_straight_line() -> None:
+    rungs = [rung(0.1, 0.9, {"filled": 0.0}), rung(0.5, 0.6, {"filled": 0.02})]
+    assert verdict.spread(rungs, "filled", 0.75).value == pytest.approx(0.01)
+    rungs[1]["sd"]["filled"] = 0.0
+    assert verdict.spread(rungs, "filled", 0.75).value == 0.0
+
+
+@pytest.mark.parametrize("overlap", [0.95, 0.55, None])
+def test_no_bar_is_read_outside_the_ladder(overlap: float | None) -> None:
+    paired = strongest(measured(0.5, 0.4, 0.6), overlap=overlap)
+    with pytest.raises(verdict.OutsideLadderError, match="no bar can be read"):
+        decided(TRACK, paired, LADDER, tier="dev")
+    got = decided(TRACK, paired, LADDER)
+    assert got["decision"] == "fail"
+    assert [c["check"] for c in got["checks"]] == ["outside the ladder"]
+    assert got["checks"][0]["range"] == [0.6, 0.9]
+
+
 GENERAL_LADDER = [
-    {
-        "sigma": 0.3,
-        "overlap": 0.6,
-        "sd": {
+    rung(
+        0.3,
+        0.6,
+        {
             "kept_auc": 0.01,
             "repeat_excess": 0.01,
             "precision": 0.01,
             "kept_lift": 0.1,
             "laion_pct": 0.01,
+            "auc_within": 0.01,
         },
-    }
+    )
 ]
 
 
 def general(laion: dict[str, Any] | None, **over: Any) -> dict[str, Any]:
-    still = measured(0.0, -0.01, 0.01)
     paired = {
         "kept_auc": measured(0.05, 0.02, 0.08),
-        "repeat_excess": still,
-        "precision": still,
-        "kept_lift": still,
-        "seconds": {"champion": 10.0, "candidate": 10.0},
+        "repeat_excess": HELD,
+        "precision": HELD,
+        "kept_lift": HELD,
+        "auc_within": HELD,
+        "seconds": SECONDS,
         "overlap": 0.6,
         **over,
     }
     return paired if laion is None else {**paired, "laion_pct": laion}
 
 
-HELD = measured(0.0, -0.01, 0.01)
-
-
 def test_general_passes_on_kept_ranking_while_your_precision_holds() -> None:
-    got = verdict.decide("strongest-general", general(HELD), GENERAL_LADDER)
+    got = decided("strongest-general", general(HELD), GENERAL_LADDER)
     assert got["decision"] == "pass"
     assert [c["measure"] for c in got["checks"] if c["check"] == "gain"] == ["kept_auc"]
 
 
 def test_general_does_not_pass_on_your_precision_alone() -> None:
     rated_only = general(HELD, kept_auc=HELD, precision=measured(0.05, 0.02, 0.08))
-    assert verdict.decide("strongest-general", rated_only, GENERAL_LADDER)["decision"] == "fail"
+    assert decided("strongest-general", rated_only, GENERAL_LADDER)["decision"] == "fail"
 
 
-def test_general_kept_ranking_gain_fails_when_your_precision_falls() -> None:
-    traded = general(HELD, precision=measured(-0.05, -0.07, -0.03))
-    assert verdict.decide("strongest-general", traded, GENERAL_LADDER)["decision"] == "fail"
-
-
-def test_general_may_not_rank_kept_originals_lower() -> None:
-    lower = general(HELD, kept_auc=measured(-0.05, -0.07, -0.03))
-    assert verdict.decide("strongest-general", lower, GENERAL_LADDER)["decision"] == "fail"
+@pytest.mark.parametrize("name", ["kept_auc", "precision", "auc_within"])
+def test_general_fails_when_a_guard_falls(name: str) -> None:
+    fell = general(HELD, **{name: measured(-0.05, -0.07, -0.03)})
+    assert decided("strongest-general", fell, GENERAL_LADDER)["decision"] == "fail"
 
 
 def test_general_may_not_pick_what_laion_ranks_lower() -> None:
     """LAION is General's second judge: it can stop a change, never pass one."""
-    held = verdict.decide("strongest-general", general(measured(0.0, -0.01, 0.01)), GENERAL_LADDER)
-    assert held["decision"] == "pass"
-    fell = verdict.decide(
-        "strongest-general", general(measured(-0.05, -0.07, -0.03)), GENERAL_LADDER
-    )
+    fell = decided("strongest-general", general(measured(-0.05, -0.07, -0.03)), GENERAL_LADDER)
     assert fell["decision"] == "fail"
     assert "laion_pct" not in [c["measure"] for c in fell["checks"] if c["check"] == "gain"]
 
 
 def test_general_is_not_decided_without_laion() -> None:
     with pytest.raises(verdict.NoBarError, match="laion_pct"):
-        verdict.decide("strongest-general", general(None), GENERAL_LADDER)
+        decided("strongest-general", general(None), GENERAL_LADDER)
 
 
-STORY_LADDER = [
-    {
-        "sigma": 0.3,
-        "overlap": 0.5,
-        "sd": {"rated_auc": 0.01, "set_repetition": 0.01, "within": 0.01, "filled": 0.0},
-    }
-]
+STORY_SPREAD = {
+    "rated_auc": 0.01,
+    "set_repetition": 0.01,
+    "within": 0.01,
+    "filled": 0.0,
+    "siglip": 0.01,
+    "finished_beats_swaps": 0.01,
+    "unfit_located": 0.01,
+}
+STORY_LADDER = [rung(0.3, 0.5, STORY_SPREAD)]
+ALLOWED = {"siglip": 0.002, "finished_beats_swaps": 0.05}
+LESS = measured(-0.06, -0.09, -0.03)
+STILL = measured(0.0, -0.015, 0.015)
 
 
-def story(auc: dict[str, Any], repetition: dict[str, Any], filled: float = 0.0) -> dict[str, Any]:
+def story(
+    auc: dict[str, Any], repetition: dict[str, Any], filled: float = 0.0, **over: Any
+) -> dict[str, Any]:
     return {
         "filled": measured(filled, filled, filled),
         "rated_auc": auc,
         "set_repetition": repetition,
-        "within": measured(0.0, -0.01, 0.01),
+        "within": HELD,
+        "siglip": HELD,
+        "finished_beats_swaps": HELD,
+        "unfit_located": HELD,
         "seconds": {"champion": 2.0, "candidate": 2.0},
         "overlap": 0.5,
+        **over,
     }
 
 
+def yours(paired: dict[str, Any], **over: Any) -> Any:
+    return decided("story-yours", paired, STORY_LADDER, **{"allowances": ALLOWED, **over})
+
+
 def test_a_story_change_passes_by_repeating_less_when_the_verdicts_hold() -> None:
-    less = story(measured(0.0, -0.015, 0.015), measured(-0.06, -0.09, -0.03))
-    assert verdict.decide("story-yours", less, STORY_LADDER)["decision"] == "pass"
+    assert yours(story(STILL, LESS))["decision"] == "pass"
 
 
 def test_a_story_change_that_repeats_less_but_reads_verdicts_worse_fails() -> None:
-    worse = story(measured(-0.05, -0.08, -0.02), measured(-0.06, -0.09, -0.03))
-    assert verdict.decide("story-yours", worse, STORY_LADDER)["decision"] == "fail"
+    assert yours(story(measured(-0.05, -0.08, -0.02), LESS))["decision"] == "fail"
 
 
 def test_a_story_change_that_reads_verdicts_better_may_not_repeat_more() -> None:
-    better = story(measured(0.05, 0.02, 0.08), measured(0.0, -0.01, 0.01))
-    assert verdict.decide("story-yours", better, STORY_LADDER)["decision"] == "pass"
-    more = story(measured(0.05, 0.02, 0.08), measured(0.05, 0.03, 0.07))
-    assert verdict.decide("story-yours", more, STORY_LADDER)["decision"] == "fail"
+    better = measured(0.05, 0.02, 0.08)
+    assert yours(story(better, HELD))["decision"] == "pass"
+    assert yours(story(better, measured(0.05, 0.03, 0.07)))["decision"] == "fail"
 
 
 def test_a_story_change_may_not_make_fewer_stories_than_were_asked_for() -> None:
-    """Attempt 001 (14 November 2026) removed repetition by making 4 stories of 12. The
-    owner made ``filled`` a guard the same day; nulls always fill, so any shortfall fails."""
-    less = measured(-0.06, -0.09, -0.03)
-    still = measured(0.0, -0.015, 0.015)
-    assert verdict.decide("story-yours", story(still, less), STORY_LADDER)["decision"] == "pass"
-    spread = {"rated_auc": 0.01, "set_repetition": 0.01, "within": 0.01, "filled": 0.0}
-    ladder = [
-        {"sigma": 0.3, "overlap": 0.5, "sd": {**spread, "unfit_located": 0.01, "siglip": 0.01}}
-    ]
+    """Nulls always fill, so any shortfall fails."""
     for track in ("story-yours", "story-general"):
-        short = {**story(still, less, filled=-0.02), "unfit_located": still, "siglip": still}
-        assert verdict.decide(track, short, ladder)["decision"] == "fail"
+        whole, short = story(STILL, LESS), story(STILL, LESS, filled=-0.02)
+        assert decided(track, whole, STORY_LADDER, allowances=ALLOWED)["decision"] == "pass"
+        assert decided(track, short, STORY_LADDER, allowances=ALLOWED)["decision"] == "fail"
 
 
-def test_a_story_ladder_made_before_filled_was_a_guard_gives_no_verdict() -> None:
-    spread = {"rated_auc": 0.01, "set_repetition": 0.01, "within": 0.01}
-    old = [{"sigma": 0.3, "overlap": 0.5, "sd": spread}]
-    less = story(measured(0.0, -0.015, 0.015), measured(-0.06, -0.09, -0.03))
+def test_a_ladder_that_lacks_a_guards_spread_gives_no_verdict() -> None:
+    old = [rung(0.3, 0.5, {k: v for k, v in STORY_SPREAD.items() if k != "filled"})]
     with pytest.raises(verdict.NoBarError, match="filled"):
-        verdict.decide("story-yours", less, old)
+        decided("story-yours", story(STILL, LESS), old, allowances=ALLOWED)
+
+
+def test_story_yours_gains_clear_a_wider_bar_than_its_guards() -> None:
+    between = yours(story(measured(0.0215, 0.01, 0.03), HELD))
+    assert between["decision"] == "partial"
+    assert check(between, "gain", "rated_auc")["bar"] == pytest.approx(0.0228)
+    assert check(between, "not worse", "rated_auc")["bar"] == pytest.approx(-0.02)
+    assert yours(story(measured(0.023, 0.01, 0.03), HELD))["decision"] == "pass"
+    general = decided("story-general", story(HELD, measured(-0.021, -0.03, -0.01)), STORY_LADDER)
+    assert general["decision"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("allowance", "se", "bar"),
+    [(0.03, 0.005, 0.03), (0.002, 0.005, 0.01), (0.002, 0.5, 0.02)],
+)
+def test_a_fixed_guard_allows_what_is_left_or_the_noise_whichever_is_more(
+    allowance: float, se: float, bar: float
+) -> None:
+    for tier in ("dev", "validation"):
+        for fall, ok in ((bar - 1e-4, True), (bar + 1e-4, False)):
+            fell = story(STILL, LESS, siglip=measured(-fall, -1.0, 1.0, se=se))
+            got = yours(fell, tier=tier, allowances={**ALLOWED, "siglip": allowance})
+            assert check(got, "fixed", "siglip")["ok"] is ok
+            assert got["decision"] == ("pass" if ok else "fail")
+
+
+def test_a_fall_at_one_place_is_caught_where_the_nulls_cap_the_noise() -> None:
+    """Its own error is as large as the fall, so only the cap can catch it."""
+    one = measured(-0.2, -0.6, 0.2, se=0.2)
+    assert yours(story(STILL, LESS, siglip=one))["decision"] == "fail"
+    assert yours(story(STILL, LESS, finished_beats_swaps=one))["decision"] == "pass"
+
+
+def test_finished_stories_guard_validation_and_only_flag_dev() -> None:
+    fell = story(STILL, LESS, finished_beats_swaps=measured(-0.06, -0.07, -0.05, se=0.001))
+    assert yours(fell)["decision"] == "fail"
+    dev = yours(fell, tier="dev")
+    assert dev["decision"] == "pass"
+    assert [f["measure"] for f in dev["flags"]] == ["finished_beats_swaps"]
+
+
+def test_a_validation_check_of_a_fixed_guard_tells_only_the_gain_and_the_answer() -> None:
+    fell = story(STILL, LESS, siglip=measured(-0.015, -0.02, -0.01, se=0.001))
+    got = yours(fell, allowances={"siglip": 0.0123, "finished_beats_swaps": 0.0456})
+    for name in ("siglip", "finished_beats_swaps"):
+        assert set(check(got, "fixed", name)) == {"check", "measure", "gain", "ok"}
+    assert "0.0123" not in json.dumps(got)
+    assert "0.0456" not in json.dumps(got)
+    on_dev = check(yours(fell, tier="dev"), "fixed", "siglip")
+    assert {"allowance", "own_noise", "x", "bar"} <= set(on_dev)
+
+
+def test_a_fixed_guard_without_its_margin_gives_no_verdict() -> None:
+    with pytest.raises(verdict.NoBarError, match="loop margins story-yours"):
+        yours(story(STILL, LESS), allowances=None)
+
+
+def test_a_registered_line_only_tightens_a_guard() -> None:
+    fell = strongest(measured(0.05, 0.01, 0.09), precision=measured(-0.03, -0.05, -0.01))
+    assert decided(TRACK, fell, LADDER)["decision"] == "pass"
+    tight = decided(TRACK, fell, LADDER, lines={"precision": 0.02})
+    assert tight["decision"] == "fail"
+    got = check(tight, "not worse", "precision")
+    assert (got["bar"], got["x"], got["line"]) == (-0.02, pytest.approx(0.04), 0.02)
+    wide = check(decided(TRACK, fell, LADDER, lines={"precision": 9}), "not worse", "precision")
+    assert wide["bar"] == pytest.approx(-0.04)
+
+
+@pytest.mark.parametrize(
+    ("track", "lines", "says"),
+    [
+        (TRACK, {"kept_lift": 0.1}, "kept_lift"),
+        (TRACK, {"precision": 0}, "positive"),
+        (TRACK, {"precision": -0.1}, "positive"),
+        (TRACK, {"precision": True}, "positive"),
+        (TRACK, {"precision": "0.1"}, "positive"),
+        (TRACK, {"precision": float("nan")}, "positive"),
+        (TRACK, {"precision": float("inf")}, "positive"),
+        (TRACK, [], "object"),
+        ("story-yours", {"siglip": 0.1}, "fixed"),
+    ],
+)
+def test_a_registered_line_names_a_guard_and_a_positive_number(
+    track: str, lines: Any, says: str
+) -> None:
+    assert says in str(verdict.line_problem(track, lines))
+    assert verdict.line_problem(TRACK, {"precision": 0.01, "auc_within": 1}) is None
 
 
 def test_no_verdict_without_a_null_ladder() -> None:
     with pytest.raises(verdict.NoBarError, match="loop null"):
-        verdict.decide(TRACK, strongest(measured(0.05, 0.01, 0.09)), [])
+        decided(TRACK, strongest(measured(0.05, 0.01, 0.09)), [])
+
+
+OVERLAPS = (0.95, 0.9, 0.8, 0.6, 0.4, 0.2)
+
+
+def whole_ladder(track: str, **over: Any) -> list[dict[str, Any]]:
+    rule = verdict.RULES[track]
+    names = {m for m, _ in (*rule.gains, *rule.guards)} | {f.measure for f in rule.fixed}
+    return [
+        rung(s, o, dict.fromkeys(sorted(names), 0.01), **over)
+        for s, o in zip(verdict.SIGMAS, OVERLAPS, strict=True)
+    ]
+
+
+def held(track: str, tier: str) -> set[str]:
+    return {f.measure for f in verdict.RULES[track].fixed if tier in f.tiers}
+
+
+@pytest.mark.parametrize("track", guard.TRACKS)
+@pytest.mark.parametrize("tier", ["dev", "validation"])
+def test_a_whole_ladder_is_ready_and_decides(track: str, tier: str) -> None:
+    rungs = whole_ladder(track)
+    known = held(track, tier)
+    assert verdict.ready(track, rungs, tier=tier, held=known, overlap=0.6) == []
+    names = {n for r in rungs for n in r["sd"]}
+    paired = {**dict.fromkeys(names, HELD), "seconds": SECONDS, "overlap": 0.5}
+    verdict.decide(track, paired, rungs, tier=tier, allowances=dict.fromkeys(known, 0.0))
+
+
+def test_ready_names_each_thing_missing_and_the_command_that_mends_it() -> None:
+    def missing(rungs: list[dict[str, Any]], **over: Any) -> str:
+        given = {"tier": "validation", "held": held("story-yours", "validation"), **over}
+        return " ".join(verdict.ready("story-yours", rungs, **given))
+
+    whole = whole_ladder("story-yours")
+    assert "loop null story-yours`" in missing([])
+    assert "--tier dev" in missing([], tier="dev")
+    assert "rungs" in missing(whole[:-1])
+    assert "8 nulls" in missing(whole_ladder("story-yours", nulls=2))
+    gone = whole_ladder("story-yours")
+    del gone[2]["sd"]["within"]
+    assert "'within'" in missing(gone)
+    assert "3 places" in missing(whole_ladder("story-yours", units=2))
+    assert "loop margins story-yours" in missing(whole, held=set())
+    assert "0.78" in missing(whole, overlap=0.25)
+    assert "0.78" not in missing(whole, overlap=0.6)
+    flat = whole_ladder(TRACK)
+    del flat[0]["sd_centred"]["auc_within"]
+    assert "about their own mean" in " ".join(
+        verdict.ready(TRACK, flat, tier="validation", held=set())
+    )
 
 
 def test_a_record_names_the_dev_reports_its_quick_result_rests_on() -> None:
@@ -1066,9 +1312,11 @@ def test_a_closing_row_commits_the_dev_reports_it_names_that_are_not_committed(
 
 
 def measured_sources(**over: str) -> dict[str, str]:
-    harness = "\n\n".join(f"def {name}():\n    return 1" for name in lock.MEASURES_IN_HARNESS)
     files = {name: f"# {name}" for name in lock.MEASURE_FILES}
-    return {**files, lock.HARNESS: harness + "\n\ndef taste_for():\n    return 0\n", **over}
+    for file, names in lock.MEASURES_IN.items():
+        files[file] = "\n\n".join(f"def {name}():\n    return 1" for name in names)
+    files[lock.HARNESS] += "\n\ndef progress():\n    return 0\n"
+    return {**files, **over}
 
 
 def test_the_measures_digest_moves_with_a_measure_and_not_with_an_option() -> None:
@@ -1112,37 +1360,6 @@ def test_a_look_needs_the_measures_its_attempt_and_its_ladder_were_made_with() -
         lock.refuse_stale(registered=None, ladder="old", track=TRACK, tier="dev", current="m")
 
 
-def test_a_ladder_made_before_the_lock_counts_while_the_measures_are_unchanged() -> None:
-    lock.refuse_stale(
-        registered=None, ladder=None, current=lock.BEFORE_LOCK, track=TRACK, tier="validation"
-    )
-    with pytest.raises(guard.Refused, match="loop null"):
-        lock.refuse_stale(
-            registered=None, ladder=None, current="changed", track=TRACK, tier="validation"
-        )
-
-
-def test_a_look_is_refused_before_validation_opens_when_the_measures_moved(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(guard, "require_branch", lambda: None)
-    monkeypatch.setattr(ledger, "verify_splits", list)
-    monkeypatch.setattr(loop, "uncommitted", list)
-    monkeypatch.setattr(ledger, "may_look", lambda *a, **k: 1)
-    monkeypatch.setattr(receipts, "refuse_look", lambda _: None)
-    monkeypatch.setattr(ledger, "registration", lambda _: {"head": "abc"})
-    monkeypatch.setattr(ledger, "ladder_measures", lambda *a: "new")
-    monkeypatch.setattr(lock, "at", lambda _: "old")
-    monkeypatch.setattr(lock, "now", lambda: "new")
-
-    def opened(*_: object, **__: object) -> int:
-        raise AssertionError("validation was opened")
-
-    monkeypatch.setattr(loop, "run_sandboxed", opened)
-    with pytest.raises(guard.Refused, match="since this attempt was registered"):
-        loop.look(TRACK, "validation", "strongest-yours-008", ["x"])
-
-
 def test_a_measure_change_is_not_committed_while_an_attempt_is_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1177,21 +1394,11 @@ def test_a_null_ladder_is_stamped_with_the_measures_it_was_made_with(
     monkeypatch.setattr(loop, "commit", lambda *a, **k: "h")
     monkeypatch.setattr(loop, "rel", str)
     args = loop.parser().parse_args(["null", TRACK, "--tier", "dev"])
+    assert tuple(float(s) for s in args.sigmas.split(",")) == verdict.SIGMAS
+    assert args.seeds == verdict.MIN_NULLS
     loop.cmd_null(args)
     assert ledger.ladder_measures(TRACK, "dev") == "m1"
-
-
-def test_a_quick_reading_needs_a_dev_ladder_made_with_todays_measures(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    report = {"tier": "dev", "configs": {"g0": {}, "c": {}}, "champion": "g0", "track": TRACK}
-    monkeypatch.setattr(summarize, "read_report", lambda _: report)
-    monkeypatch.setattr(summarize, "paired", lambda *_: {})
-    monkeypatch.setattr(ledger, "ladder_measures", lambda *_: "old")
-    monkeypatch.setattr(lock, "now", lambda: "new")
-    args = loop.parser().parse_args(["quick", "r.json.gz", "--candidate", "c"])
-    with pytest.raises(guard.Refused, match="--tier dev"):
-        loop.cmd_quick(args)
+    assert ledger.ladder_champion(TRACK, "dev") == configs.champion_sha256(TRACK)
 
 
 REVIEWED = "Reviewer: plan-critic-stats\n\n1. A finding.\n\nVerdict: PROCEED WITH CHANGES — fix 1\n"
@@ -1267,7 +1474,7 @@ class Desk:
 
     def register(self, raw: bytes, review: str, **over: Any) -> dict[str, Any]:
         found = self.check(raw, review, **over)
-        return ledger.register(receipts.attempt(raw), review=found, head="abc")
+        return ledger.register(receipts.attempt(raw), review=found, pins=PINS, head="abc")
 
     def answer(self, row: dict[str, Any], answer: str, reason: str = "") -> None:
         hashes = f"{row['review_sha256']} {row['attempt_sha256']} {receipts.code(row['track'])}"
@@ -1689,6 +1896,8 @@ def running(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str]
     monkeypatch.setattr(loop, "trees", lambda: TREES)
     monkeypatch.setattr(loop, "head", lambda: "h")
     monkeypatch.setattr(loop, "repo_head", lambda _: "h")
+    monkeypatch.setattr(loop, "pins", lambda *_: PINS)
+    monkeypatch.setattr(loop, "refuse_unready", lambda *_, **__: None)
     return said
 
 
@@ -1813,7 +2022,7 @@ def test_bars_commit_without_free_text(
     desk: Desk, running: list[tuple[list[str], str]], tmp_path: Path
 ) -> None:
     rows = tmp_path / "bars.json"
-    rows.write_text(json.dumps([{"track": TRACK, "name": "validation_looks", "value": 12}]))
+    rows.write_text(json.dumps([{"track": TRACK, "name": "locked_every", "value": 12}]))
     ran("bars", str(rows), "--reason", "per decision 0018")
     assert [message for _, message in running] == ["Loop: 1 bars"]
 
@@ -1920,6 +2129,14 @@ def test_an_attempt_that_is_closed_or_has_looked_is_not_asked_about(owner: Desk)
     owner_asked = Owner()
     accept_review.main([], ask=owner_asked)
     assert owner_asked.asked == []
+
+
+def test_an_attempt_with_only_its_dev_reading_still_waits_for_the_owner(owner: Desk) -> None:
+    raw = owner.attempt()
+    owner.reviewed("a1", raw)
+    row = owner.register(raw, "a1")
+    quick_row(row["id"])
+    assert [r["id"] for r in accept_review.waiting()] == [row["id"]]
 
 
 @pytest.mark.parametrize("which", ["review", "prompt"])
@@ -2164,6 +2381,7 @@ def test_a_rung_holds_the_nulls_moves_and_their_spread_about_their_own_mean() ->
     moves = [-0.05, -0.1, -0.15]
     assert rung["sd"]["precision"] == pytest.approx((sum(m * m for m in moves) / 3) ** 0.5)
     assert rung["sd_centred"]["precision"] == pytest.approx(0.05)
+    assert rung["se"]["precision"] < rung["sd"]["precision"]
     assert rung["units"]["precision"] == 3
 
 
@@ -2175,6 +2393,7 @@ def test_a_rungs_spread_is_never_below_the_nulls_own_jackknife_error() -> None:
     one = summarize.paired(report, "champ", "n1")["precision"]
     assert one["se"] > abs(one["difference"]) * 0.99
     assert rung["sd"]["precision"] == pytest.approx(max(abs(one["difference"]), one["se"]))
+    assert rung["se"]["precision"] == pytest.approx(one["se"])
 
 
 def dev_report() -> dict[str, Any]:
@@ -2223,3 +2442,986 @@ def test_no_two_stage_draw_off_dev_or_without_devs_photos() -> None:
     assert summarize.two_stage({**report, "tier": "validation"}, "x", "y") == {}
     assert summarize.two_stage({k: v for k, v in report.items() if k != "dev"}, "x", "y") == {}
     assert summarize.two_stage({**report, "track": "story-yours"}, "x", "y") == {}
+
+
+def as_config(tmp_path: Path, body: str, name: str = "c.toml") -> Path:
+    path = tmp_path / name
+    head = 'track = "strongest-yours"\ntask = "best"\ntemplate = "yours"\n'
+    path.write_text(head + body)
+    return path
+
+
+def test_a_configs_hash_is_of_what_it_does_not_of_how_it_is_written(tmp_path: Path) -> None:
+    plain = as_config(tmp_path, 'name = "a"\n[options]\n[taste]\nl2 = 1000.0\n')
+    same = configs.options_sha256(plain)
+    diversity = json.dumps(configs.canonical_of(plain)["options"]["diversity"])
+    for body in (
+        'name = "b"\n\n\n[options]\n\n[taste]\nl2   =   1000\n',
+        f'name = "a"\n[options]\ndiversity = {diversity}\n[taste]\nl2 = 1000.0\n',
+        'name = "a"\n[options]\n',
+        'name = "a"\n[taste]\nkeep = 1.0\n',
+    ):
+        assert configs.options_sha256(as_config(tmp_path, body, "d.toml")) == same
+    for body in (
+        'name = "a"\n[options]\ndiversity = 0.9\n',
+        'name = "a"\n[taste]\nl2 = 300.0\n',
+        'name = "a"\n[models]\naesthetic = "laion"\n',
+    ):
+        assert configs.options_sha256(as_config(tmp_path, body, "d.toml")) != same
+
+
+def test_an_unknown_taste_setting_is_refused_not_hashed_away(tmp_path: Path) -> None:
+    with pytest.raises(guard.Refused, match="ltwo"):
+        configs.options_sha256(as_config(tmp_path, 'name = "a"\n[taste]\nltwo = 3.0\n'))
+
+
+@pytest.mark.parametrize("track", guard.TRACKS)
+def test_every_config_of_the_tracks_has_a_hash(track: str) -> None:
+    found = {
+        path.name: configs.options_sha256(path)
+        for path in (guard.LOOP / "tracks" / track).glob("*.toml")
+    }
+    assert found["champion.toml"] == configs.champion_sha256(track)
+
+
+@pytest.mark.parametrize("gone", ledger.PIN_FIELDS)
+def test_a_registration_pins_what_it_will_be_judged_by(books: Path, gone: str) -> None:
+    short = {k: v for k, v in PINS.items() if k != gone}
+    with pytest.raises(guard.Refused, match=gone):
+        ledger.register(registration(), review=RECORD, pins=short, head="abc")
+    row = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    assert {k: row[k] for k in PINS} == PINS
+
+
+def test_a_registration_names_its_candidate_and_may_tighten_a_guard(books: Path) -> None:
+    unnamed = {k: v for k, v in registration().items() if k != "candidate"}
+    with pytest.raises(guard.Refused, match="candidate"):
+        ledger.register(unnamed, review=RECORD, pins=PINS, head="abc")
+    lined = registration(guard_lines={"precision": 0.02})
+    row = ledger.register(lined, review=RECORD, pins=PINS, head="abc")
+    assert row["guard_lines"] == {"precision": 0.02}
+    with pytest.raises(guard.Refused, match="no 'not worse' check"):
+        ledger.check_attempt(registration(guard_lines={"nope": 0.02}))
+
+
+def test_a_pinned_ladder_is_read_after_a_newer_one_is_written(books: Path) -> None:
+    for value in ([{"sigma": 0.1}], [{"sigma": 0.3}]):
+        ledger.bar({"track": TRACK, "name": "ladder", "value": value, "reason": "r"})
+        if value[0]["sigma"] == 0.1:
+            pinned = ledger.ladder_sha256(TRACK, "validation")
+    row = {"track": TRACK, "ladders": {"validation": pinned}}
+    assert ledger.pinned_ladder(row, "validation") == [{"sigma": 0.1}]
+    with pytest.raises(guard.Refused, match="ladder it was registered with"):
+        ledger.pinned_ladder({**row, "ladders": {"validation": "0" * 64}}, "validation")
+
+
+def looked(attempt: str) -> None:
+    ledger.log_look({"track": TRACK, "tier": "validation", "attempt": attempt})
+
+
+def test_only_the_owners_void_closes_a_looked_at_attempt_by_hand(books: Path) -> None:
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    looked(reg["id"])
+    with pytest.raises(guard.Refused, match="loop decide"):
+        ledger.record(by_hand(reg["id"]), head="h", registered_in="r")
+    ledger.VOIDS.write_text(f"# attempt, then why\n\n{reg['id']}\tthe rule crashed\n")
+    with pytest.raises(guard.Refused, match="'fail'"):
+        ledger.record(
+            by_hand(reg["id"], decision="not-built", built=False), head="h", registered_in="r"
+        )
+    with pytest.raises(guard.Refused, match="void"):
+        ledger.record(outcome(reg["id"]), head="h", registered_in="r", decided=True)
+    row = ledger.record(by_hand(reg["id"]), head="h", registered_in="r")
+    assert row["decision"] == "fail"
+    assert row["reason"].startswith("void: the rule crashed")
+
+
+def test_a_void_that_cannot_be_read_is_refused(books: Path) -> None:
+    ledger.VOIDS.write_text("strongest-yours-001 no tab\n")
+    with pytest.raises(guard.Refused, match=r"voids\.txt line 1"):
+        ledger.void_of("strongest-yours-001")
+
+
+def quick_row(attempt: str, **over: Any) -> None:
+    row = {"track": TRACK, "tier": "dev", "kind": "quick", "attempt": attempt, "overlap": 0.6}
+    ledger.log_look({**row, "reading": {"checks": []}, **over})
+
+
+def test_a_dev_reading_is_neither_a_look_nor_budget(books: Path) -> None:
+    ledger.bar({"track": TRACK, "name": "validation_looks", "value": 1, "reason": "r"})
+    with_ladder()
+    reg = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    quick_row(reg["id"])
+    assert ledger.budget(TRACK) == (0, 1)
+    assert ledger.may_look(TRACK, "validation", reg["id"]) == 1
+
+
+def test_the_first_dev_reading_of_a_candidate_carries_over(books: Path) -> None:
+    first = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    assert ledger.quick_of(first["id"]) is None
+    quick_row(first["id"], overlap=0.61)
+    quick_row(first["id"], overlap=0.7)
+    ledger.record(
+        by_hand(first["id"], decision="not-built", built=False), head="h", registered_in="r"
+    )
+    again = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    found = ledger.quick_of(again["id"])
+    assert found is not None
+    assert (found["attempt"], found["overlap"]) == (first["id"], 0.61)
+    for key in ("candidate", "champion", "measures"):
+        changed = {"path": CANDIDATE, "options_sha256": "9"} if key == "candidate" else "9"
+        pins = {**PINS, key: changed}
+        other = ledger.register(registration(), review=RECORD, pins=pins, head="abc")
+        assert ledger.quick_of(other["id"]) is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ladder", "dev_ladder", "ladder_measures", "dev_ladder_champion", "validation_looks",
+     "validation_epoch"],
+)  # fmt: skip
+def test_no_hand_writes_a_ladder_the_budget_or_the_epoch(
+    running: list[tuple[list[str], str]], tmp_path: Path, name: str
+) -> None:
+    with pytest.raises(guard.Refused, match=name):
+        ran("bar", TRACK, name, "99", "--reason", "r")
+    rows = tmp_path / "rows.json"
+    rows.write_text(
+        json.dumps(
+            [
+                {"track": TRACK, "name": "locked_every", "value": 3},
+                {"track": TRACK, "name": name, "value": 9},
+            ]
+        )
+    )
+    with pytest.raises(guard.Refused, match=name):
+        ran("bars", str(rows), "--reason", "r")
+    assert (ledger.read(ledger.BARS), running) == ([], [])
+
+
+def test_no_null_run_or_bar_while_the_track_has_an_open_attempt(
+    running: list[tuple[list[str], str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def opened(*_: object, **__: object) -> Path:
+        raise AssertionError("a tier was opened")
+
+    monkeypatch.setattr(loop, "look", opened)
+    open_ = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    rows = tmp_path / "rows.json"
+    rows.write_text(json.dumps([{"track": TRACK, "name": "locked_every", "value": 3}]))
+    for argv in (
+        ("null", TRACK),
+        ("bar", TRACK, "locked_every", "3", "--reason", "r"),
+        ("bars", str(rows), "--reason", "r"),
+    ):
+        with pytest.raises(guard.Refused, match=open_["id"]):
+            ran(*argv)
+    assert ran("bar", "story-yours", "locked_every", "3", "--reason", "r") == 0
+
+
+def test_the_data_behind_the_measures_is_part_of_their_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lock, "REPO", tmp_path)
+    monkeypatch.setattr(lock, "LOOP", tmp_path / "loop")
+    frozen = tmp_path / "loop" / "splits"
+    frozen.mkdir(parents=True)
+    (tmp_path / ".private").mkdir()
+    seen = {lock.data_digest()}
+    for path in (
+        tmp_path / ".private" / "place-words.toml",
+        frozen / "places.json",
+        frozen / "look-alikes-2027-01-01.json",
+        frozen / "look-alikes-2027-01-02.json",
+    ):
+        path.write_text("{}")
+        seen.add(lock.data_digest())
+    (frozen / "places.json").write_text("{ }")
+    seen.add(lock.data_digest())
+    assert len(seen) == 6
+
+
+def test_the_measures_lock_reads_the_tools_as_they_stand(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = lock.now()
+    monkeypatch.setattr(lock, "data_digest", lambda: "other data")
+    assert lock.now() != before
+
+
+def mark(track: str, digest: str) -> None:
+    ledger.append(ledger.MARGINS, {"track": track, "kind": "written", "mark": digest})
+
+
+def test_a_tracks_rules_are_the_verdict_the_margins_code_and_its_own_margins(
+    books: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / "loop" / "tools"
+    tools.mkdir(parents=True)
+    for name in ("verdict.py", "margins.py", "summarize.py"):
+        (tools / name).write_text("a")
+    monkeypatch.setattr(lock, "LOOP", tmp_path / "loop")
+    strongest_, yours_ = lock.rules_now(TRACK), lock.rules_now("story-yours")
+    mark("story-yours", "m1")
+    assert lock.rules_now(TRACK) == strongest_
+    assert lock.rules_now("story-yours") != yours_
+    (tools / "summarize.py").write_text("b")
+    assert lock.rules_now(TRACK) == strongest_
+    for name in ("verdict.py", "margins.py"):
+        (tools / name).write_text("b")
+        assert lock.rules_now(TRACK) != strongest_
+        (tools / name).write_text("a")
+
+
+@pytest.mark.parametrize("name", ["verdict.py", "margins.py"])
+def test_the_rules_are_not_committed_while_an_attempt_is_open(name: str) -> None:
+    path = f"claude/improvement-loop/tools/{name}"
+    lock.refuse_rules_change([path], [])
+    lock.refuse_rules_change(["claude/improvement-loop/tools/loop.py"], ["x-001"])
+    with pytest.raises(guard.Refused, match="x-001"):
+        lock.refuse_rules_change([path, "README.md"], ["x-001"])
+
+
+def margins_report(tier: str, siglip: float, finished: float, units: int = 5) -> dict[str, Any]:
+    paired = {
+        "siglip": {**measured(siglip, 0.0, 0.0), "units": units},
+        "finished_beats_swaps": {**measured(finished, 0.0, 0.0), "units": units},
+    }
+    return {
+        "track": "story-yours",
+        "tier": tier,
+        "champion": "now",
+        "configs": {"now": {}, "past": {}},
+        "paired": paired,
+    }
+
+
+REFERENCE = {
+    "track": "story-yours",
+    "reference": {"path": "p", "options_sha256": "7" * 64},
+    "champion": "8" * 64,
+    "trees": {"src/": "t"},
+    "reason": "r",
+}
+
+
+@pytest.fixture
+def sealed_store(books: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str | None]:
+    store: dict[str, str | None] = {"blob": None}
+    monkeypatch.setattr(margins, "sealed_blob", lambda: store["blob"])
+
+    def paired(report: dict[str, Any], before: str, after: str) -> dict[str, Any]:
+        assert (before, after) == ("past", "now")
+        return dict(report["paired"])
+
+    monkeypatch.setattr(summarize, "paired", paired)
+    return store
+
+
+def save(store: dict[str, str | None]) -> None:
+    store["blob"] = margins.blob(margins.FILE.read_bytes())
+
+
+def write_margins(store: dict[str, str | None] | None = None) -> dict[str, Any]:
+    reports = {
+        "dev": margins_report("dev", -0.004, -0.5),
+        "validation": margins_report("validation", -0.0123, 0.2),
+    }
+    margins.refer(REFERENCE)
+    row = margins.write("story-yours", reports, {"dev": "a", "validation": "b"})
+    if store is not None:
+        save(store)
+    return row
+
+
+def test_the_margins_are_what_the_past_change_gave_up_and_never_negative(
+    sealed_store: dict[str, str | None],
+) -> None:
+    row = write_margins(sealed_store)
+    assert margins.held("story-yours", "dev") == {"siglip"}
+    assert margins.held("story-yours", "validation") == {"siglip", "finished_beats_swaps"}
+    tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
+    assert tiers["dev"] == {"siglip": {"m": 0.004, "allowance": 0.004, "excess": 0.0}}
+    assert tiers["validation"]["siglip"]["m"] == 0.0123
+    assert tiers["validation"]["finished_beats_swaps"]["m"] == 0.0
+    assert row["kind"] == "written"
+    assert row["dev"] == tiers["dev"]
+    assert "0.0123" not in ledger.MARGINS.read_text()
+
+
+def test_margins_are_written_once_and_only_after_a_reference(
+    sealed_store: dict[str, str | None],
+) -> None:
+    with pytest.raises(guard.Refused, match="loop reference"):
+        margins.reference("story-yours")
+    with pytest.raises(guard.Refused, match="no fixed guard"):
+        margins.refer({**REFERENCE, "track": TRACK})
+    write_margins(sealed_store)
+    margins.FILE.unlink()
+    with pytest.raises(guard.Refused, match="already written"):
+        margins.reference("story-yours")
+    with pytest.raises(guard.Refused, match="already written"):
+        margins.refer(REFERENCE)
+
+
+def test_a_margin_that_rests_on_too_few_places_is_not_written(
+    sealed_store: dict[str, str | None],
+) -> None:
+    margins.refer(REFERENCE)
+    reports = {
+        "dev": margins_report("dev", -0.004, 0.0, units=2),
+        "validation": margins_report("validation", 0.0, 0.0),
+    }
+    with pytest.raises(guard.Refused, match="fewer than 3 places"):
+        margins.write("story-yours", reports, {"dev": "a", "validation": "b"})
+    assert not margins.FILE.exists()
+
+
+def test_the_margins_are_read_only_as_the_sealed_store_holds_them(
+    sealed_store: dict[str, str | None],
+) -> None:
+    write_margins()
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        margins.held("story-yours", "dev")
+    save(sealed_store)
+    forged = json.loads(margins.FILE.read_text())
+    forged["tracks"]["story-yours"]["validation"]["siglip"]["allowance"] = 9.0
+    margins.FILE.write_text(json.dumps(forged))
+    mark("story-yours", margins.mark(forged["key"], forged["tracks"]["story-yours"]))
+    with pytest.raises(guard.Refused, match="sealed store"):
+        margins.held("story-yours", "validation")
+
+
+def test_the_margins_match_the_ledgers_newest_mark(sealed_store: dict[str, str | None]) -> None:
+    write_margins(sealed_store)
+    mark("story-yours", "0" * 64)
+    with pytest.raises(guard.Refused, match="ledger"):
+        margins.held("story-yours", "dev")
+
+
+def test_the_ledgers_mark_needs_the_sealed_key(sealed_store: dict[str, str | None]) -> None:
+    row = write_margins(sealed_store)
+    held_ = json.loads(margins.FILE.read_text())
+    rows = held_["tracks"]["story-yours"]
+    assert len(bytes.fromhex(held_["key"])) == 32
+    assert margins.mark(held_["key"], rows) == row["mark"] == ledger.margins_mark("story-yours")
+    assert margins.mark("00" * 32, rows) != row["mark"]
+    text = json.dumps(rows, sort_keys=True).encode()
+    assert hashlib.sha256(text).hexdigest() != row["mark"]
+
+
+def test_the_blob_hash_is_gits_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(*args: str) -> None:
+        subprocess.run(  # noqa: S603 - git, fixed arguments
+            ["git", f"--git-dir={tmp_path / '.sealed.git'}", f"--work-tree={tmp_path}", *args],  # noqa: S607
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+
+    monkeypatch.setattr(guard, "REPO", tmp_path)
+    monkeypatch.setattr(margins, "REPO", tmp_path)
+    monkeypatch.setattr(margins, "SEALED_GIT", tmp_path / ".sealed.git")
+    file = tmp_path / "ledger" / "fixed-margins.json"
+    monkeypatch.setattr(margins, "FILE", file)
+    file.parent.mkdir()
+    file.write_text('{"x": 1}\n')
+    run("init", "-q", "-b", "main")
+    assert margins.sealed_blob() is None
+    run("add", "ledger")
+    run("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "m")
+    assert margins.sealed_blob() == margins.blob(file.read_bytes())
+
+
+def reading(siglip: float, finished: float | None = None) -> dict[str, Any]:
+    checks = [{"check": "fixed", "measure": "siglip", "gain": siglip, "ok": True}]
+    if finished is not None:
+        checks.append(
+            {"check": "fixed", "measure": "finished_beats_swaps", "gain": finished, "ok": True}
+        )
+    return {"decision": "pass", "checks": checks}
+
+
+def test_a_shipped_fall_uses_up_the_allowance_and_the_rest_is_kept_count_of(
+    sealed_store: dict[str, str | None],
+) -> None:
+    first = write_margins(sealed_store)
+    row = margins.lower("story-yours", "story-yours-009", reading(-0.01, 0.3), reading(-0.001))
+    assert row is not None
+    assert (row["kind"], row["attempt"]) == ("lowered", "story-yours-009")
+    assert row["mark"] != first["mark"]
+    tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
+    assert tiers["validation"]["siglip"]["allowance"] == pytest.approx(0.0023)
+    assert tiers["validation"]["siglip"]["m"] == 0.0123
+    assert tiers["validation"]["finished_beats_swaps"] == {"m": 0, "allowance": 0, "excess": 0}
+    assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        margins.lower("story-yours", "story-yours-010", reading(0.0, 0.0), reading(0.0))
+    save(sealed_store)
+    for n in (10, 11):
+        row = margins.lower("story-yours", f"story-yours-0{n}", reading(-0.01, -0.02), reading(0.5))
+        save(sealed_store)
+    tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
+    assert tiers["validation"]["siglip"]["allowance"] == 0.0
+    assert tiers["validation"]["siglip"]["excess"] == pytest.approx(0.0177)
+    assert tiers["validation"]["finished_beats_swaps"]["excess"] == pytest.approx(0.04)
+    assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
+    assert row is not None
+    assert set(row) == {"track", "kind", "attempt", "mark", "dev", "at"}
+    assert margins.lower(TRACK, "strongest-yours-009", reading(-1.0), reading(-1.0)) is None
+
+
+def test_the_margins_decide_without_telling(sealed_store: dict[str, str | None]) -> None:
+    fell = story(STILL, LESS, siglip=measured(-0.012, -0.02, -0.01, se=0.0))
+    with pytest.raises(verdict.NoBarError, match="loop margins story-yours"):
+        margins.decide("story-yours", fell, STORY_LADDER, tier="validation")
+    write_margins(sealed_store)
+    got = margins.decide("story-yours", fell, STORY_LADDER, tier="validation")
+    assert got["decision"] == "pass"
+    assert "0.0123" not in json.dumps(got)
+    assert margins.decide("story-yours", fell, STORY_LADDER, tier="dev")["decision"] == "fail"
+    sealed_store["blob"] = None
+    margins.decide(TRACK, strongest(HELD), LADDER, tier="validation")
+
+
+def test_the_margins_are_put_back_as_they_were(sealed_store: dict[str, str | None]) -> None:
+    put_back = margins.undo()
+    write_margins(sealed_store)
+    before = margins.FILE.read_bytes()
+    again = margins.undo()
+    margins.lower("story-yours", "story-yours-009", reading(-0.01, 0.0), reading(0.0))
+    again()
+    assert margins.FILE.read_bytes() == before
+    put_back()
+    assert not margins.FILE.exists()
+
+
+def test_only_one_module_opens_the_margins() -> None:
+    naming = {
+        path.name
+        for path in TOOLS.glob("*.py")
+        if "fixed-margins" in path.read_text() or "margins.FILE" in path.read_text()
+    }
+    assert naming == {"margins.py"}
+
+
+def null_ladder(track: str, tier: str, rungs: list[dict[str, Any]] | None = None) -> None:
+    parts = {
+        "": rungs or whole_ladder(track),
+        "_measures": lock.now(),
+        "_champion": configs.champion_sha256(track),
+    }
+    for part, value in parts.items():
+        name = f"{ledger.ladder_name(tier)}{part}"
+        ledger.bar({"track": track, "name": name, "value": value, "reason": "r"})
+
+
+@dataclasses.dataclass
+class Bench:
+    """A track whose ladders are ready, with one report on the table."""
+
+    said: list[tuple[list[str], str]]
+    report: dict[str, Any]
+    paired: dict[str, Any]
+
+    def attempt(self, **over: Any) -> str:
+        row = registration(**over)
+        pins = loop.pins(row["track"], row["candidate"])
+        return str(ledger.register(row, review=RECORD, pins=pins, head="abc")["id"])
+
+    def quick(self, *more: str) -> int:
+        return ran("quick", "r.json.gz", "--candidate", "c", *more)
+
+
+@pytest.fixture
+def bench(
+    running: list[tuple[list[str], str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Bench:
+    monkeypatch.setattr(loop, "pins", PINS_OF)
+    monkeypatch.setattr(loop, "refuse_unready", REFUSE_UNREADY)
+    monkeypatch.setattr(loop, "registered_in", lambda _: "h")
+    monkeypatch.setattr(lock, "now", lambda: "m")
+    monkeypatch.setattr(lock, "rules_now", lambda track: f"rules of {track}")
+    for tier in ("dev", "validation"):
+        null_ladder(TRACK, tier)
+    (tmp_path / "r.json.gz").write_bytes(b"a report")
+    made = Bench(
+        running,
+        {
+            "track": TRACK,
+            "tier": "dev",
+            "champion": "y0",
+            "configs": {
+                "y0": {"options_sha256": configs.champion_sha256(TRACK)},
+                "c": {"options_sha256": configs.options_sha256(guard.REPO / CANDIDATE)},
+            },
+            "measures": "m",
+            "dirty": "",
+            "head": "abc",
+            "tools_sha256": "t",
+        },
+        strongest(measured(0.05, 0.01, 0.09), overlap=0.6),
+    )
+    monkeypatch.setattr(summarize, "read_report", lambda _: made.report)
+    monkeypatch.setattr(summarize, "paired", lambda *_: made.paired)
+    monkeypatch.setattr(summarize, "two_stage", lambda *_: {"precision": [-0.1, 0.1]})
+    return made
+
+
+PINS_OF = loop.pins
+REFUSE_UNREADY = loop.refuse_unready
+
+
+def test_the_pins_are_the_candidate_the_champion_the_ladders_the_rules_and_the_measures(
+    bench: Bench,
+) -> None:
+    got = loop.pins(TRACK, CANDIDATE)
+    assert got == {
+        "candidate": {
+            "path": CANDIDATE,
+            "options_sha256": configs.options_sha256(guard.REPO / CANDIDATE),
+        },
+        "champion": configs.champion_sha256(TRACK),
+        "ladders": {t: ledger.ladder_sha256(TRACK, t) for t in ("dev", "validation")},
+        "rules": f"rules of {TRACK}",
+        "measures": "m",
+    }
+    with pytest.raises(guard.Refused, match="a look takes a config in"):
+        loop.pins("story-yours", CANDIDATE)
+
+
+def test_a_candidate_that_does_what_the_champion_does_is_refused(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(configs, "options_sha256", lambda _: "same")
+    with pytest.raises(guard.Refused, match="as the champion does"):
+        loop.pins(TRACK, CANDIDATE)
+
+
+def test_a_track_whose_ladders_are_ready_may_register(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop.refuse_unready(TRACK)
+    with pytest.raises(guard.Refused, match="loop null strongest-general"):
+        loop.refuse_unready("strongest-general")
+    monkeypatch.setattr(lock, "now", lambda: "new")
+    with pytest.raises(guard.Refused, match="other measures") as stale:
+        loop.refuse_unready(TRACK)
+    assert f"loop null {TRACK} --tier dev" in str(stale.value)
+    assert f"loop null {TRACK}`" in str(stale.value)
+
+
+def test_a_ladder_of_an_earlier_champion_is_not_ready(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(configs, "champion_sha256", lambda _: "another")
+    with pytest.raises(guard.Refused, match="another champion"):
+        loop.refuse_unready(TRACK)
+
+
+def test_register_asks_whether_a_verdict_could_be_given_before_it_writes(
+    bench: Bench, desk: Desk
+) -> None:
+    raw = desk.attempt()
+    desk.reviewed("a1", raw)
+    null_ladder(TRACK, "validation", whole_ladder(TRACK, nulls=2))
+    asked = ("register", str(desk.root / "attempt.json"), "--review", "a1")
+    with pytest.raises(guard.Refused, match="8 nulls"):
+        ran(*asked)
+    assert ledger.read(ledger.REGISTRATIONS) == []
+    null_ladder(TRACK, "validation")
+    ran(*asked)
+    (row,) = ledger.read(ledger.REGISTRATIONS)
+    assert row["candidate"]["path"] == CANDIDATE
+
+
+@pytest.mark.parametrize("void", [False, True])
+def test_a_candidate_is_looked_at_once_against_a_champion(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, void: bool
+) -> None:
+    attempt = bench.attempt()
+    pins = loop.pins(TRACK, CANDIDATE)
+    loop.refuse_looked_at(TRACK, pins)
+    looked(attempt)
+    if void:
+        ledger.VOIDS.write_text(f"{attempt}\tcrashed\n")
+    with pytest.raises(guard.Refused, match=attempt):
+        loop.refuse_looked_at(TRACK, pins)
+    loop.refuse_looked_at(TRACK, {**pins, "champion": "another"})
+    other = {"path": CANDIDATE, "options_sha256": "another"}
+    loop.refuse_looked_at(TRACK, {**pins, "candidate": other})
+
+
+def test_a_look_from_before_the_pins_counts_by_its_report(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger.append(ledger.REGISTRATIONS, {"id": "old-001", "track": TRACK})
+    ledger.log_look(
+        {
+            "track": TRACK,
+            "tier": "validation",
+            "attempt": "old-001",
+            "configs": [CANDIDATE],
+            "report": "r.json.gz",
+        }
+    )
+    source = hashlib.sha256(configs.champion(TRACK).read_bytes()).hexdigest()[:12]
+    bench.report["configs"] = {"y0": {"sha": source}, "c": {"sha": "x"}}
+    pins = loop.pins(TRACK, CANDIDATE)
+    with pytest.raises(guard.Refused, match="old-001"):
+        loop.refuse_looked_at(TRACK, pins)
+    bench.report["configs"]["y0"]["sha"] = "an earlier champion"
+    loop.refuse_looked_at(TRACK, pins)
+
+
+def test_a_quick_reading_without_an_attempt_logs_nothing(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert bench.quick() == 0
+    assert (ledger.read(ledger.LOOKS), bench.said) == ([], [])
+    out = capsys.readouterr().out
+    assert '"two_stage_90"' in out
+    assert "nothing logged" in out
+
+
+@pytest.mark.parametrize(
+    ("over", "says"),
+    [
+        ({"measures": "old"}, "other measures"),
+        ({"champion": "c"}, "not a candidate"),
+        ({"tier": "validation"}, "reads dev's"),
+    ],
+)
+def test_a_quick_reading_is_of_todays_measures_and_champion(
+    bench: Bench, over: dict[str, Any], says: str
+) -> None:
+    bench.report |= over
+    with pytest.raises(guard.Refused, match=says):
+        bench.quick()
+
+
+def test_a_quick_reading_needs_todays_champion_and_dev_ladder(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger.bar({"track": TRACK, "name": "dev_ladder_measures", "value": "old", "reason": "r"})
+    with pytest.raises(guard.Refused, match="--tier dev"):
+        bench.quick()
+    bench.report["configs"]["y0"]["options_sha256"] = "old"
+    with pytest.raises(guard.Refused, match="champion has changed"):
+        bench.quick()
+
+
+def test_a_quick_reading_outside_the_ladder_is_refused(bench: Bench) -> None:
+    attempt = bench.attempt()
+    bench.paired["overlap"] = 0.1
+    with pytest.raises(guard.Refused, match="spent for nothing"):
+        bench.quick("--attempt", attempt)
+    assert ledger.read(ledger.LOOKS) == []
+
+
+def test_the_first_reading_of_an_attempt_is_logged_and_binds(bench: Bench) -> None:
+    attempt = bench.attempt(guard_lines={"precision": 0.005})
+    with pytest.raises(guard.Refused, match=f"--attempt {attempt}"):
+        bench.quick()
+    assert bench.quick("--attempt", attempt) == 0
+    (row,) = ledger.read(ledger.LOOKS)
+    assert (row["kind"], row["tier"], row["attempt"]) == ("quick", "dev", attempt)
+    assert row["report"] == "r.json.gz"
+    assert row["report_sha256"] == hashlib.sha256(b"a report").hexdigest()
+    assert row["overlap"] == 0.6
+    assert check(row["reading"], "not worse", "precision")["line"] == 0.005
+    assert bench.said == [(["r.json.gz", "looks.jsonl"], f"Loop: {attempt} dev reading")]
+    with pytest.raises(guard.Refused, match="the first reading binds"):
+        bench.quick("--attempt", attempt)
+
+
+def test_an_attempts_reading_is_of_its_own_candidate_from_committed_code(bench: Bench) -> None:
+    attempt = bench.attempt()
+    bench.report["dirty"] = "src/calico/x.py"
+    with pytest.raises(guard.Refused, match="uncommitted"):
+        bench.quick("--attempt", attempt)
+    bench.report["dirty"] = ""
+    bench.report["configs"]["c"]["options_sha256"] = "another"
+    with pytest.raises(guard.Refused, match="not the candidate"):
+        bench.quick("--attempt", attempt)
+
+
+def test_an_attempts_reading_is_by_the_ladder_it_was_registered_with(
+    bench: Bench, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attempt = bench.attempt()
+    null_ladder(TRACK, "dev", [rung(0.1, 0.6, {"auc_within": 9, "precision": 9})])
+    bench.quick("--attempt", attempt)
+    assert '"decision": "pass"' in capsys.readouterr().out
+
+
+def test_a_look_takes_the_registered_candidate_after_its_dev_reading(bench: Bench) -> None:
+    attempt = bench.attempt()
+    with pytest.raises(guard.Refused, match="loop quick"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    quick_row(attempt)
+    loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    with pytest.raises(guard.Refused, match="exactly one"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE, CANDIDATE])
+    other = CANDIDATE.replace("l2-300", "dino")
+    with pytest.raises(guard.Refused, match="not the candidate"):
+        loop.refuse_unpinned(TRACK, attempt, [other])
+
+
+def test_a_look_that_could_fall_outside_the_ladder_is_refused(bench: Bench) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt, overlap=0.21)
+    with pytest.raises(guard.Refused, match="could fall outside it"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "says"),
+    [
+        (lock, "now", "measures changed"),
+        (lock, "rules_now", "rules"),
+        (configs, "champion_sha256", "champion"),
+    ],
+)
+def test_nothing_is_judged_after_what_it_was_registered_with_moved(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, module: Any, name: str, says: str
+) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt)
+    looked(attempt)
+    monkeypatch.setattr(module, name, lambda *_: "moved")
+    with pytest.raises(guard.Refused, match=says):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    with pytest.raises(guard.Refused, match=says):
+        ran("decide", attempt, "--quick-result", "q", "--reason", "r")
+
+
+def test_validation_opens_only_after_the_pins_are_checked(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = bench.attempt()
+    ledger.bar({"track": TRACK, "name": "validation_looks", "value": 9, "reason": "r"})
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(ledger, "verify_splits", list)
+    monkeypatch.setattr(receipts, "refuse_look", lambda _: None)
+
+    def opened(*_: object, **__: object) -> int:
+        raise AssertionError("validation was opened")
+
+    monkeypatch.setattr(loop, "run_sandboxed", opened)
+    with pytest.raises(guard.Refused, match="loop quick"):
+        loop.look(TRACK, "validation", attempt, [CANDIDATE])
+    quick_row(attempt)
+    with pytest.raises(AssertionError, match="validation was opened"):
+        loop.look(TRACK, "validation", attempt, [CANDIDATE])
+
+
+def seen(bench: Bench, attempt: str) -> None:
+    bench.report["tier"] = "validation"
+    ledger.log_look(
+        {
+            "track": bench.report["track"],
+            "tier": "validation",
+            "attempt": attempt,
+            "report": "r.json.gz",
+            "report_sha256": hashlib.sha256(b"a report").hexdigest(),
+        }
+    )
+
+
+def decide(attempt: str) -> int:
+    return ran("decide", attempt, "--quick-result", "dev held", "--reason", "r")
+
+
+def test_a_verdict_reads_the_pinned_ladder_and_the_registered_lines(bench: Bench) -> None:
+    attempt = bench.attempt(guard_lines={"precision": 0.005})
+    with pytest.raises(guard.Refused, match="no validation look"):
+        decide(attempt)
+    seen(bench, attempt)
+    with pytest.raises(guard.Refused, match="no dev reading"):
+        decide(attempt)
+    quick_row(attempt)
+    null_ladder(TRACK, "validation", [rung(0.1, 0.6, {"auc_within": 9, "precision": 9})])
+    assert decide(attempt) == 0
+    (row,) = ledger.read(ledger.LEDGER)
+    assert row["decision"] == "pass"
+    assert row["validation"]["rungs"] == [{"sigma": 0.5, "overlap": 0.6}]
+    assert check(row["guardrails"], "not worse", "precision")["line"] == 0.005
+    assert bench.said[-1] == (["ledger.jsonl"], f"Loop: {attempt} pass")
+
+
+def test_a_look_outside_the_ladder_is_recorded_as_a_fail(bench: Bench) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt)
+    seen(bench, attempt)
+    bench.paired["overlap"] = 0.1
+    decide(attempt)
+    (row,) = ledger.read(ledger.LEDGER)
+    assert row["decision"] == "fail"
+    assert row["guardrails"]["checks"][0]["check"] == "outside the ladder"
+
+
+def test_a_voided_attempt_is_not_decided(bench: Bench) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt)
+    seen(bench, attempt)
+    ledger.VOIDS.write_text(f"{attempt}\tcrashed\n")
+    with pytest.raises(guard.Refused, match="voided"):
+        decide(attempt)
+    assert ledger.read(ledger.LEDGER) == []
+
+
+YOURS_CANDIDATE = "claude/improvement-loop/tracks/story-yours/dw05.toml"
+
+
+@pytest.fixture
+def story_attempt(bench: Bench, sealed_store: dict[str, str | None]) -> str:
+    write_margins(sealed_store)
+    for tier in ("dev", "validation"):
+        null_ladder("story-yours", tier)
+    bench.report["track"] = "story-yours"
+    bench.report["configs"] = {
+        "now": {"options_sha256": configs.champion_sha256("story-yours")},
+        "past": {"options_sha256": configs.options_sha256(guard.REPO / YOURS_CANDIDATE)},
+    }
+    bench.report["champion"] = "now"
+    attempt = bench.attempt(track="story-yours", candidate=YOURS_CANDIDATE)
+    quick_row(attempt, track="story-yours", reading=reading(-0.001))
+    seen(bench, attempt)
+    fall = measured(-0.005, -0.01, 0.0)
+    bench.paired = story(measured(0.05, 0.02, 0.08), HELD, siglip=fall, overlap=0.6)
+    return attempt
+
+
+@pytest.fixture
+def plain_paired(story_attempt: str, bench: Bench, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(summarize, "paired", lambda *_: bench.paired)
+    return story_attempt
+
+
+def test_a_pass_lowers_what_is_left_and_asks_the_owner_to_seal_it(
+    plain_paired: str,
+    bench: Bench,
+    sealed_store: dict[str, str | None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    decide(plain_paired)
+    out = capsys.readouterr().out
+    assert "make sealed-save" in out
+    assert "0.0123" not in out
+    assert "0.0073" not in out
+    tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
+    assert tiers["validation"]["siglip"]["allowance"] == pytest.approx(0.0073)
+    assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
+    assert bench.said[-1][0] == ["ledger.jsonl", "margins.jsonl"]
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        margins.held("story-yours", "validation")
+
+
+def test_a_verdict_that_is_not_committed_leaves_the_margins_as_they_were(
+    plain_paired: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = (margins.FILE.read_bytes(), ledger.MARGINS.read_bytes())
+
+    def failing(*_: object, **__: object) -> str:
+        raise guard.Refused("checks failed")
+
+    monkeypatch.setattr(loop, "commit", failing)
+    with pytest.raises(guard.Refused, match="checks failed"):
+        decide(plain_paired)
+    assert (margins.FILE.read_bytes(), ledger.MARGINS.read_bytes()) == before
+    assert ledger.read(ledger.LEDGER) == []
+
+
+def test_a_fail_leaves_the_margins_alone(plain_paired: str, bench: Bench) -> None:
+    before = margins.FILE.read_bytes()
+    bench.paired["rated_auc"] = measured(-0.5, -0.6, -0.4)
+    decide(plain_paired)
+    assert margins.FILE.read_bytes() == before
+    assert bench.said[-1][0] == ["ledger.jsonl"]
+
+
+SY1 = "claude/improvement-loop/tracks/story-yours/spend-alike.toml"
+
+
+def test_the_margins_are_measured_once_from_a_committed_reference(
+    running: list[tuple[list[str], str]],
+    sealed_store: dict[str, str | None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(ledger, "verify_splits", list)
+    monkeypatch.setattr(loop, "STATE", tmp_path / ".loop")
+    monkeypatch.setattr(guard, "LOOP", tmp_path / "claude" / "improvement-loop")
+    monkeypatch.setattr(guard, "track_config", lambda _, path: REPO_ROOT / path)
+    monkeypatch.setattr(configs, "champion_sha256", lambda _: "8" * 64)
+    ran_on: list[tuple[str, Path]] = []
+
+    def harness(argv: list[str], *_: object, mode: str) -> int:
+        tier = argv[argv.index("--tier") + 1]
+        out = Path(argv[argv.index("--out") + 1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(tier)
+        assert argv[argv.index("--config") + 1].endswith("spend-alike.toml")
+        assert mode == guard.look_mode(tier)
+        ran_on.append((tier, out))
+        return 0
+
+    drops = {"dev": -0.004, "validation": -0.0123}
+    monkeypatch.setattr(loop, "run_sandboxed", harness)
+    monkeypatch.setattr(
+        summarize,
+        "read_report",
+        lambda path: margins_report(path.read_text(), drops[path.read_text()], 0.0),
+    )
+    with pytest.raises(guard.Refused, match="loop reference"):
+        ran("margins", "story-yours")
+    ran("reference", "story-yours", "--config", SY1, "--reason", "the change it made")
+    assert running[-1] == (["margins.jsonl"], "Loop: story-yours margins' reference")
+    monkeypatch.setattr(loop, "trees", lambda: {"src/": "moved"})
+    with pytest.raises(guard.Refused, match="since the reference"):
+        ran("margins", "story-yours")
+    monkeypatch.setattr(loop, "trees", lambda: TREES)
+    assert ran_on == []
+    ran("margins", "story-yours")
+    out = capsys.readouterr().out
+    assert "make sealed-save" in out
+    assert "0.0123" not in out
+    (_, dev), (_, validation) = ran_on
+    assert dev.exists()
+    assert not validation.exists()
+    assert (tmp_path / ".loop" / "cache") in validation.parents
+    assert running[-1][0] == [dev.relative_to(tmp_path).as_posix(), "margins.jsonl"]
+    with pytest.raises(guard.Refused, match="already written"):
+        ran("margins", "story-yours")
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_a_harness_run_knows_the_measures_it_runs_by(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loop, "git", lambda *_: "abc\n")
+    monkeypatch.setattr(loop, "uncommitted", list)
+    monkeypatch.setattr(lock, "now", lambda: "the measures")
+    assert loop.sandbox_env(tmp_path)["LOOP_MEASURES"] == "the measures"
+
+
+def test_two_open_attempts_on_one_candidate_get_one_look(bench: Bench) -> None:
+    first, second = bench.attempt(), bench.attempt()
+    quick_row(first)
+    loop.refuse_unpinned(TRACK, second, [CANDIDATE])
+    looked(first)
+    with pytest.raises(guard.Refused, match=f"had its look.*{first}"):
+        loop.refuse_unpinned(TRACK, second, [CANDIDATE])
+
+
+def test_a_dev_reading_without_its_margin_names_only_the_margins_command(bench: Bench) -> None:
+    null_ladder("story-yours", "dev")
+    bench.report["track"] = "story-yours"
+    bench.report["configs"]["y0"]["options_sha256"] = configs.champion_sha256("story-yours")
+    bench.paired = story(STILL, LESS, overlap=0.6)
+    with pytest.raises(guard.Refused, match="loop margins story-yours") as refused:
+        bench.quick()
+    assert "loop null" not in str(refused.value)

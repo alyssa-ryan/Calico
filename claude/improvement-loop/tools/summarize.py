@@ -492,7 +492,7 @@ def ladder(report: dict[str, Any]) -> list[dict[str, Any]]:
             rungs[float(info["null"]["sigma"])].append(paired(report, champion, name))
     out = []
     for sigma, runs in sorted(rungs.items()):
-        rung: dict[str, Any] = {"sd": {}, "sd_centred": {}, "units": {}}
+        rung: dict[str, Any] = {"sd": {}, "sd_centred": {}, "se": {}, "units": {}}
         for key in runs[0]:
             if key in ("seconds", "overlap"):
                 continue
@@ -501,7 +501,8 @@ def ladder(report: dict[str, Any]) -> list[dict[str, Any]]:
             if not moved or not errors:
                 continue
             away = float(np.sqrt(np.mean(np.square(moved))))
-            rung["sd"][key] = max(away, float(np.mean(errors)))
+            rung["se"][key] = float(np.mean(errors))
+            rung["sd"][key] = max(away, rung["se"][key])
             rung["units"][key] = min(r[key]["units"] for r in runs)
             if len(moved) > 1:
                 rung["sd_centred"][key] = float(np.std(moved, ddof=1))

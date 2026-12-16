@@ -56,7 +56,7 @@ def hook_errors(row: dict[str, Any]) -> list[str]:
 
 
 def waiting() -> list[dict[str, Any]]:
-    looked = {r.get("attempt") for r in ledger.read(ledger.LOOKS)}
+    looked = {r.get("attempt") for r in ledger.validation_looks()}
     rows = [ledger.registration(a) for track in TRACKS for a in ledger.open_attempts(track)]
     return [
         r

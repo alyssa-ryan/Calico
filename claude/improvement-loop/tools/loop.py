@@ -11,18 +11,21 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import configs
 import guard
 import ledger
 import lock
+import margins
 import receipts
 import reviews
+import verdict
 from guard import REAL_HOME, REPO, STATE, Refused, git
 
 sys.path.insert(0, str(REPO / "scripts"))
 import public_check
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 HOMES = STATE / "homes"
 CURRENT = STATE / "home"
@@ -141,6 +144,7 @@ def sandbox_env(home: Path) -> dict[str, str]:
         LOOP_HEAD=git("rev-parse", "HEAD").strip(),
         LOOP_DIRTY=" ".join(uncommitted()),
         LOOP_TOOLS_SHA256=tools_sha256(),
+        LOOP_MEASURES=lock.now(),
         CALICO_HOME=str(home),
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
@@ -163,15 +167,136 @@ def run_sandboxed(
     return subprocess.run(command, cwd=REPO, env=env, check=False).returncode
 
 
+def pins(track: str, config: str) -> dict[str, Any]:
+    """What a registration will be judged by, as it stands now."""
+    candidate = configs.options_sha256(guard.track_config(track, config))
+    champion = configs.champion_sha256(track)
+    if candidate == champion:
+        raise Refused(f"{config} does exactly as the champion does")
+    return {
+        "candidate": {"path": config, "options_sha256": candidate},
+        "champion": champion,
+        "ladders": {tier: ledger.ladder_sha256(track, tier) for tier in TIERS_WITH_A_LADDER},
+        "rules": lock.rules_now(track),
+        "measures": lock.now(),
+    }
+
+
+TIERS_WITH_A_LADDER = ("dev", "validation")
+
+
+def refuse_unready(
+    track: str, *, attempt: dict[str, Any] | None = None, overlap: float | None = None
+) -> None:
+    """Refuses what a verdict could not decide, before a registration or a look is spent."""
+    problems = []
+    for tier in TIERS_WITH_A_LADDER:
+        null = f"`loop null {track}{'' if tier == 'validation' else f' --tier {tier}'}`"
+        rungs = ledger.pinned_ladder(attempt, tier) if attempt else ledger.ladder(track, tier)
+        if rungs and ledger.ladder_measures(track, tier) != lock.now():
+            problems.append(f"{tier}'s null ladder was made with other measures: run {null}")
+        elif rungs and ledger.ladder_champion(track, tier) != configs.champion_sha256(track):
+            problems.append(f"{tier}'s null ladder is of another champion: run {null}")
+        else:
+            problems += verdict.ready(
+                track, rungs, tier=tier, held=margins.held(track, tier), overlap=overlap
+            )
+    if problems:
+        raise Refused(f"no verdict could be given on {track}: " + "; ".join(problems))
+
+
+def same_pair(look: dict[str, Any], track: str, pinned: dict[str, Any]) -> bool:
+    import summarize
+
+    registered = ledger.registration(look["attempt"])
+    wanted = (pinned["candidate"]["options_sha256"], pinned["champion"])
+    if "champion" in registered:
+        return (registered["candidate"]["options_sha256"], registered["champion"]) == wanted
+    report = summarize.read_report(REPO / look["report"])
+    source = hashlib.sha256(configs.champion(track).read_bytes()).hexdigest()[:12]
+    if report["configs"][report["champion"]]["sha"] != source:
+        return False
+    files = [guard.REPO / c for c in look["configs"]]
+    return any(configs.options_sha256(f) == wanted[0] for f in files if f.exists())
+
+
+def refuse_looked_at(track: str, pinned: dict[str, Any]) -> None:
+    for row in ledger.validation_looks(track):
+        if same_pair(row, track, pinned):
+            raise Refused(
+                f"this candidate had its look against this champion as {row['attempt']}, whatever "
+                "came of it. A config with other options is a new candidate"
+            )
+
+
+def refuse_open(track: str, what: str) -> None:
+    open_ = ledger.open_attempts(track)
+    if open_:
+        raise Refused(f"{what} may not change while {open_} are open: close them first")
+
+
+def refuse_moved(row: dict[str, Any]) -> None:
+    """Refuses an attempt whose measures, champion or rules are not as it was registered."""
+    track = row["track"]
+    if "champion" not in row:
+        raise Refused(f"{row['id']} pins nothing: close it and register it again")
+    if ledger.void_of(row["id"]) is not None:
+        raise Refused(f"the owner voided {row['id']}: close it as 'fail' with `loop record`")
+    lock.refuse_stale(
+        registered=row["measures"],
+        ladder=ledger.ladder_measures(track),
+        current=lock.now(),
+        track=track,
+        tier="validation",
+    )
+    lock.refuse_other_rules(row["rules"], track)
+    if row["champion"] != configs.champion_sha256(track):
+        raise Refused(f"{track}'s champion changed since {row['id']} was registered")
+
+
+def refuse_unpinned(track: str, attempt: str, given: list[str]) -> None:
+    row = ledger.registration(attempt)
+    refuse_moved(row)
+    if len(given) != 1:
+        raise Refused(f"a look takes exactly one --config, not {len(given)}")
+    if (
+        configs.options_sha256(guard.track_config(track, given[0]))
+        != row["candidate"]["options_sha256"]
+    ):
+        raise Refused(f"{given[0]} is not the candidate {attempt} was registered with")
+    refuse_looked_at(track, row)
+    quick = ledger.quick_of(attempt)
+    if quick is None:
+        raise Refused(
+            f"{attempt} has no dev reading: run `loop quick REPORT --candidate NAME "
+            f"--attempt {attempt}` first"
+        )
+    refuse_unready(track, attempt=row, overlap=quick["overlap"])
+
+
+def run_harness(
+    track: str, tier: str, given: list[Path], out: Path, *, nulls: str = "", seeds: int = 0
+) -> None:
+    argv = ["python", str(guard.LOOP / "tools" / "harness.py"), track, "--tier", tier]
+    for config in given:
+        argv += ["--config", str(config)]
+    if nulls:
+        argv += ["--nulls", nulls, "--null-seeds", str(seeds)]
+    argv += ["--out", str(out)]
+    code = run_sandboxed(argv, mode=guard.look_mode(tier))
+    if code != 0 or not out.exists():
+        raise Refused(f"the {tier} evaluation failed (exit {code}); no look was logged")
+
+
 def look(
     track: str,
     tier: str,
     attempt: str | None,
-    configs: list[str],
+    given: list[str],
     *,
     final: bool = False,
     nulls: str = "",
-    seeds: int = 2,
+    seeds: int = verdict.MIN_NULLS,
 ) -> Path:
     guard.require_branch()
     bad = ledger.verify_splits()
@@ -182,25 +307,12 @@ def look(
     n = 0 if nulls else ledger.may_look(track, tier, attempt, final=final)
     if not nulls and tier == "validation" and attempt:
         receipts.refuse_look(attempt)
-        lock.refuse_stale(
-            registered=lock.at(ledger.registration(attempt)["head"]),
-            ladder=ledger.ladder_measures(track, tier),
-            current=lock.now(),
-            track=track,
-            tier=tier,
-        )
+        refuse_unpinned(track, attempt, given)
     epoch = int(ledger.bars()[track].get("validation_epoch", 1))
     name = "nulls" if nulls else f"look{n}"
     out = guard.LOOP / "reports" / track / tier / f"{stamp()}-{name}.json.gz"
-    argv = ["python", str(guard.LOOP / "tools" / "harness.py"), track, "--tier", tier]
-    for c in configs:
-        argv += ["--config", str(guard.track_config(track, c))]
-    if nulls:
-        argv += ["--nulls", nulls, "--null-seeds", str(seeds)]
-    argv += ["--out", str(out)]
-    code = run_sandboxed(argv, mode=guard.look_mode(tier))
-    if code != 0 or not out.exists():
-        raise Refused(f"the {tier} evaluation failed (exit {code}); no look was logged")
+    files = [guard.track_config(track, c) for c in given]
+    run_harness(track, tier, files, out, nulls=nulls, seeds=seeds)
     ledger.log_look(
         {
             "track": track,
@@ -210,13 +322,17 @@ def look(
             "n": n,
             "attempt": attempt,
             "final": final,
-            "configs": configs,
+            "configs": given,
             "head": head(),
             "report": rel(out),
-            "report_sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
+            "report_sha256": file_sha256(out),
         }
     )
     return out
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def cmd_look(args: argparse.Namespace) -> int:
@@ -240,14 +356,17 @@ def cmd_locked(args: argparse.Namespace) -> int:
 def cmd_null(args: argparse.Namespace) -> int:
     import summarize
 
+    refuse_open(args.track, "the null ladders")
     name = ledger.ladder_name(args.tier)
     out = look(args.track, args.tier, None, [], nulls=args.sigmas, seeds=args.seeds)
     rungs = summarize.ladder(summarize.read_report(out))
     reason = f"nulls of the champion on {args.tier}: {rel(out)}"
-    ledger.bar({"track": args.track, "name": name, "value": rungs, "reason": reason})
-    ledger.bar(
-        {"track": args.track, "name": f"{name}_measures", "value": lock.now(), "reason": reason}
-    )
+    for part, value in (
+        ("", rungs),
+        ("_measures", lock.now()),
+        ("_champion", configs.champion_sha256(args.track)),
+    ):
+        ledger.bar({"track": args.track, "name": name + part, "value": value, "reason": reason})
     commit(
         [rel(out), rel(ledger.LOOKS), rel(ledger.BARS)],
         f"Loop: {args.track} {args.tier} null ladder ({args.sigmas})",
@@ -256,54 +375,153 @@ def cmd_null(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_quick(args: argparse.Namespace) -> int:
-    """A dev report read as a look would be, against dev's own ladder. Logs nothing."""
+def dev_report(path: Path, name: str) -> dict[str, Any]:
     import summarize
-    import verdict
 
-    report = summarize.read_report(REPO / args.report)
+    report = summarize.read_report(path)
     if report["tier"] != "dev":
-        raise Refused(f"{args.report} is a {report['tier']} report; `loop quick` reads dev's")
-    if args.candidate not in report["configs"] or args.candidate == report["champion"]:
-        raise Refused(f"{args.candidate} is not a candidate in {args.report}")
-    paired = summarize.paired(report, report["champion"], args.candidate)
-    lock.refuse_stale(
-        registered=None,
-        ladder=ledger.ladder_measures(report["track"], "dev"),
-        current=lock.now(),
-        track=report["track"],
-        tier="dev",
-    )
+        raise Refused(f"{path.name} is a {report['tier']} report; `loop quick` reads dev's")
+    if name not in report["configs"] or name == report["champion"]:
+        raise Refused(f"{name} is not a candidate in {path.name}")
+    if report.get("measures") != lock.now():
+        raise Refused(f"{path.name} was made with other measures: run the harness again")
+    champion = report["configs"][report["champion"]]["options_sha256"]
+    if champion != configs.champion_sha256(report["track"]):
+        raise Refused(f"the champion has changed since {path.name}: run the harness again")
+    return report
+
+
+def reading_for(report: dict[str, Any], candidate: str, attempt: str) -> dict[str, Any]:
+    """The registration a dev reading is logged for, if it may be."""
+    row = ledger.registration(attempt)
+    if attempt not in ledger.open_attempts(report["track"]):
+        raise Refused(f"{attempt} is not an open attempt of {report['track']}")
+    refuse_moved(row)
+    if candidate != row["candidate"]["options_sha256"]:
+        raise Refused(f"the report's config is not the candidate {attempt} was registered with")
+    if report["dirty"]:
+        raise Refused(f"the report was made from uncommitted files: {report['dirty']}")
+    logged = ledger.quick_of(attempt)
+    if logged:
+        raise Refused(
+            f"{attempt} has its dev reading, logged {logged['at']} for {logged['attempt']}: "
+            "the first reading binds"
+        )
+    return row
+
+
+def refuse_registered(track: str, candidate: str) -> None:
+    for attempt in ledger.open_attempts(track):
+        pinned = ledger.registration(attempt).get("candidate", {})
+        if pinned.get("options_sha256") == candidate:
+            raise Refused(f"this candidate is registered: read it with `--attempt {attempt}`")
+
+
+def cmd_quick(args: argparse.Namespace) -> int:
+    """A dev report read as a look would be, against dev's own ladder. Logs nothing but an
+    attempt's first reading."""
+    import summarize
+
+    path = REPO / args.report
+    report = dev_report(path, args.candidate)
+    track, champion = report["track"], report["champion"]
+    candidate = report["configs"][args.candidate]["options_sha256"]
+    if args.attempt:
+        row = reading_for(report, candidate, args.attempt)
+        rungs, lines = ledger.pinned_ladder(row, "dev"), row.get("guard_lines")
+    else:
+        refuse_registered(track, candidate)
+        lock.refuse_stale(
+            registered=None,
+            ladder=ledger.ladder_measures(track, "dev"),
+            current=lock.now(),
+            track=track,
+            tier="dev",
+        )
+        rungs, lines = ledger.ladder(track, "dev"), None
+    paired = summarize.paired(report, champion, args.candidate)
     try:
-        found = verdict.decide(report["track"], paired, ledger.ladder(report["track"], "dev"))
+        found = margins.decide(track, paired, rungs, tier="dev", lines=lines)
+    except (verdict.OutsideLadderError, verdict.NoMarginError) as exc:
+        raise Refused(str(exc)) from None
     except verdict.NoBarError as exc:
-        raise Refused(f"{exc} (for dev: `loop null {report['track']} --tier dev`)") from None
-    say(json.dumps({"candidate": args.candidate, "tier": "dev", **found}, indent=1))
-    say("read on dev: nothing logged; a verdict comes from `loop look` and `loop decide`")
+        raise Refused(f"{exc} (for dev: `loop null {track} --tier dev`)") from None
+    two_stage = summarize.two_stage(report, champion, args.candidate)
+    shown = {"candidate": args.candidate, "tier": "dev", **found, "two_stage_90": two_stage}
+    say(json.dumps(shown, indent=1))
+    if not args.attempt:
+        say("read on dev: nothing logged; a verdict comes from `loop look` and `loop decide`")
+        return 0
+    with unwritten_if_refused(ledger.LOOKS):
+        ledger.log_look(
+            {
+                "track": track,
+                "tier": "dev",
+                "kind": "quick",
+                "attempt": args.attempt,
+                "candidate": args.candidate,
+                "head": head(),
+                "report": args.report,
+                "report_sha256": file_sha256(path),
+                "overlap": found["overlap"],
+                "reading": found,
+            }
+        )
+        commit(
+            [*changed_in([args.report]), rel(ledger.LOOKS)],
+            f"Loop: {args.attempt} dev reading",
+        )
+    say(f"logged as {args.attempt}'s dev reading, which binds")
     return 0
+
+
+def looked_report(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """An attempt's look, its report and the candidate in it."""
+    import summarize
+
+    seen = ledger.look_of(row["id"])
+    path = REPO / seen["report"]
+    if file_sha256(path) != seen["report_sha256"]:
+        raise Refused(f"{seen['report']} is not the report the look wrote")
+    report = summarize.read_report(path)
+    candidates = [n for n in report["configs"] if n != report["champion"]]
+    if len(candidates) != 1:
+        raise Refused(f"the look holds {candidates}; a verdict is on one candidate")
+    held = report["configs"][candidates[0]]["options_sha256"]
+    if held != row["candidate"]["options_sha256"]:
+        raise Refused(f"the look's report is not of the candidate {row['id']} was registered with")
+    return seen, report, candidates[0]
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
     import summarize
-    import verdict
 
-    seen = ledger.look_of(args.attempt)
-    path = REPO / seen["report"]
-    if hashlib.sha256(path.read_bytes()).hexdigest() != seen["report_sha256"]:
-        raise Refused(f"{seen['report']} is not the report the look wrote")
-    report = summarize.read_report(path)
-    candidates = [n for n, c in report["configs"].items() if n != report["champion"]]
-    if len(candidates) != 1:
-        raise Refused(f"the look holds {candidates}; a verdict is on one candidate")
-    paired = summarize.paired(report, report["champion"], candidates[0])
+    row = ledger.registration(args.attempt)
+    track = row["track"]
+    refuse_uncommitted("a verdict is tied to a commit's rules")
+    refuse_moved(row)
+    seen, report, candidate = looked_report(row)
+    quick = ledger.quick_of(args.attempt)
+    if quick is None:
+        raise Refused(f"{args.attempt} has no dev reading logged")
+    paired = summarize.paired(report, report["champion"], candidate)
     try:
-        found = verdict.decide(report["track"], paired, ledger.ladder(report["track"]))
+        found = margins.decide(
+            track,
+            paired,
+            ledger.pinned_ladder(row, "validation"),
+            tier="validation",
+            lines=row.get("guard_lines"),
+        )
     except verdict.NoBarError as exc:
         raise Refused(str(exc)) from None
     reports = ledger.reports_to_commit(
         {"quick_result": args.quick_result}, changed=changed_files(), root=REPO
     )
-    with unwritten_if_refused(ledger.LEDGER):
+    with (
+        unwritten_if_refused(ledger.LEDGER, undo=margins.undo()),
+        unwritten_if_refused(ledger.MARGINS),
+    ):
         entry = ledger.record(
             {
                 "id": args.attempt,
@@ -314,9 +532,9 @@ def cmd_decide(args: argparse.Namespace) -> int:
                     "head": report["head"],
                     "tools_sha256": report["tools_sha256"],
                     "champion": report["champion"],
-                    "candidate": candidates[0],
+                    "candidate": candidate,
                     "overlap": found["overlap"],
-                    "rung": found["rung"],
+                    "rungs": found["rungs"],
                 },
                 "guardrails": {"checks": found["checks"], "flags": found["flags"]},
                 "decision": found["decision"],
@@ -326,8 +544,69 @@ def cmd_decide(args: argparse.Namespace) -> int:
             registered_in=registered_in(args.attempt),
             decided=True,
         )
-        commit([rel(ledger.LEDGER), *reports], f"Loop: {entry['id']} {entry['decision']}")
+        lowered = None
+        if found["decision"] == "pass":
+            lowered = margins.lower(track, args.attempt, found, quick["reading"])
+        books = [rel(ledger.LEDGER), *([rel(ledger.MARGINS)] if lowered else [])]
+        commit([*books, *reports], f"Loop: {entry['id']} {entry['decision']}")
     say(json.dumps(found, indent=1, ensure_ascii=False))
+    if lowered:
+        say(f"{track}'s fixed margins changed: {margins.SAVE} before its next verdict")
+    return 0
+
+
+def cmd_reference(args: argparse.Namespace) -> int:
+    refuse_uncommitted("a reference is tied to a commit's code and configs")
+    config = guard.track_config(args.track, args.config)
+    with unwritten_if_refused(ledger.MARGINS):
+        entry = margins.refer(
+            {
+                "track": args.track,
+                "reference": {
+                    "path": args.config,
+                    "options_sha256": configs.options_sha256(config),
+                },
+                "champion": configs.champion_sha256(args.track),
+                "measures": lock.now(),
+                "trees": trees(),
+                "reason": args.reason,
+            }
+        )
+        commit([rel(ledger.MARGINS)], f"Loop: {args.track} margins' reference")
+    say(json.dumps(entry, indent=1, ensure_ascii=False))
+    return 0
+
+
+def cmd_margins(args: argparse.Namespace) -> int:
+    """Measures a track's fixed margins, once. Validation's report is never kept."""
+    import summarize
+
+    guard.require_branch()
+    track = args.track
+    reference = margins.reference(track)
+    refuse_open(track, "the fixed margins")
+    bad = ledger.verify_splits()
+    if bad:
+        raise Refused(f"the frozen splits changed ({bad}); no run until they are restored")
+    refuse_uncommitted("the margins are tied to a commit")
+    if (reference["trees"], reference["measures"]) != (trees(), lock.now()):
+        raise Refused("the code, the configs or the measures changed since the reference was made")
+    name = f"{stamp()}-margins.json.gz"
+    kept = guard.LOOP / "reports" / track / "dev" / name
+    unkept = STATE / "cache" / "margins" / name
+    config = guard.track_config(track, reference["reference"]["path"])
+    try:
+        for tier, out in (("dev", kept), ("validation", unkept)):
+            run_harness(track, tier, [config], out)
+        files = {"dev": kept, "validation": unkept}
+        hashes = {tier: file_sha256(path) for tier, path in files.items()}
+        reports = {tier: summarize.read_report(path) for tier, path in files.items()}
+    finally:
+        unkept.unlink(missing_ok=True)
+    with unwritten_if_refused(ledger.MARGINS, undo=margins.undo()):
+        margins.write(track, reports, hashes)
+        commit([rel(kept), rel(ledger.MARGINS)], f"Loop: {track} margins written")
+    say(f"{track}'s fixed margins are written: {margins.SAVE} before anything reads them")
     return 0
 
 
@@ -335,6 +614,10 @@ def cmd_bars(args: argparse.Namespace) -> int:
     rows = json.loads(Path(args.file).read_text())
     if not isinstance(rows, list) or not rows:
         raise Refused(f"{args.file}: expected a list of {{track, name, value}}")
+    for row in rows:
+        ledger.refuse_by_hand(str(row.get("name")))
+    for track in sorted({str(row.get("track")) for row in rows}):
+        refuse_open(track, "its bars")
     with unwritten_if_refused(ledger.BARS):
         for row in rows:
             ledger.bar({**row, "reason": args.reason})
@@ -498,11 +781,9 @@ def commit(
         raise Refused(f"no change to commit in {missing}")
     refuse_sealed(chosen, shut)
     plan = guard.check_commit_paths(chosen, guard.owner_entries())
-    lock.refuse_change(
-        lock.at("HEAD"),
-        lock.with_files("HEAD", chosen),
-        [a for track in guard.TRACKS for a in ledger.open_attempts(track)],
-    )
+    open_ = [a for track in guard.TRACKS for a in ledger.open_attempts(track)]
+    lock.refuse_change(lock.at("HEAD"), lock.with_files("HEAD", chosen), open_)
+    lock.refuse_rules_change(chosen, open_)
     public, private = split_private(chosen)
     if public:
         refuse_private_names(message)
@@ -576,15 +857,17 @@ def repo_head(path: Path) -> str:
 
 
 @contextlib.contextmanager
-def unwritten_if_refused(path: Path) -> Iterator[None]:
+def unwritten_if_refused(path: Path, *, undo: Callable[[], None] = lambda: None) -> Iterator[None]:
     size = path.stat().st_size if path.exists() else 0
     before = repo_head(path)
     try:
         yield
     except BaseException:
-        if path.exists() and repo_head(path) == before:
-            with path.open("r+b") as handle:
-                handle.truncate(size)
+        if repo_head(path) == before:
+            if path.exists():
+                with path.open("r+b") as handle:
+                    handle.truncate(size)
+            undo()
         raise
 
 
@@ -628,8 +911,12 @@ def cmd_register(args: argparse.Namespace) -> int:
         acknowledge=acknowledgements(args.acknowledge),
         changes=args.changes,
     )
+    row = receipts.attempt(raw)
+    refuse_unready(row["track"])
+    pinned = pins(row["track"], row["candidate"])
+    refuse_looked_at(row["track"], pinned)
     with unwritten_if_refused(ledger.REGISTRATIONS):
-        entry = ledger.register(receipts.attempt(raw), review=review, head=head())
+        entry = ledger.register(row, review=review, pins=pinned, head=head())
         record = changed_in(receipts.files(entry))
         commit([rel(ledger.REGISTRATIONS), *record], f"Loop: register {entry['id']}")
     say(json.dumps(entry, indent=1, ensure_ascii=False))
@@ -659,6 +946,8 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_bar(args: argparse.Namespace) -> int:
+    ledger.refuse_by_hand(args.name)
+    refuse_open(args.track, "its bars")
     value: Any = json.loads(args.value) if args.value[:1] in "[{0123456789-.tfn" else args.value
     with unwritten_if_refused(ledger.BARS):
         entry = ledger.bar(
@@ -820,14 +1109,23 @@ def parser() -> argparse.ArgumentParser:
     lk.set_defaults(func=cmd_look)
     nl = sub.add_parser("null")
     nl.add_argument("track", choices=guard.TRACKS)
-    nl.add_argument("--sigmas", default="0.1,0.3,1.0")
-    nl.add_argument("--seeds", type=int, default=2)
+    nl.add_argument("--sigmas", default=",".join(f"{s:g}" for s in verdict.SIGMAS))
+    nl.add_argument("--seeds", type=int, default=verdict.MIN_NULLS)
     nl.add_argument("--tier", choices=sorted(ledger.LADDERS), default="validation")
     nl.set_defaults(func=cmd_null)
     qk = sub.add_parser("quick")
     qk.add_argument("report")
     qk.add_argument("--candidate", required=True)
+    qk.add_argument("--attempt", default="", help="logs the reading for this attempt, once")
     qk.set_defaults(func=cmd_quick)
+    rf = sub.add_parser("reference")
+    rf.add_argument("track", choices=guard.TRACKS)
+    rf.add_argument("--config", required=True)
+    rf.add_argument("--reason", required=True)
+    rf.set_defaults(func=cmd_reference)
+    mg = sub.add_parser("margins")
+    mg.add_argument("track", choices=guard.TRACKS)
+    mg.set_defaults(func=cmd_margins)
     de = sub.add_parser("decide")
     de.add_argument("attempt")
     de.add_argument("--quick-result", required=True)

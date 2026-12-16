@@ -4,6 +4,7 @@ import ast
 import hashlib
 from typing import TYPE_CHECKING
 
+import ledger
 from guard import LOOP, REPO, Refused, git
 
 if TYPE_CHECKING:
@@ -11,15 +12,26 @@ if TYPE_CHECKING:
 
 MEASURE_FILES = ("tools/summarize.py", "tools/calibrate_repeats.py")
 HARNESS = "tools/harness.py"
+SPLITS = "tools/splits.py"
 MEASURES_IN_HARNESS = (
     "Grid",
     "null_configs",
     "Jittered",
     "Nulled",
+    "place_words",
     "low_priority_words",
+    "left_out_words",
+    "file_number",
+    "file_numbers",
     "is_low_priority",
+    "places_left_out",
     "Labels",
+    "World",
+    "open_world",
     "fold_map",
+    "Fits",
+    "kept_share",
+    "taste_for",
     "window",
     "pack",
     "same_subject",
@@ -27,28 +39,58 @@ MEASURES_IN_HARNESS = (
     "random_repeat",
     "auc",
     "burst_mates",
+    "Runner",
+    "dev_keys",
+    "first_of_their_view",
     "strongest_eval",
     "unfit_located",
     "story_eval",
     "set_measures",
     "random_sets",
+    "trained_on",
     "evaluate",
 )
-BEFORE_LOCK = "278be2922eb16be33f31d93303134db1e68f2c4e3f1bf55d7a360588b3fe7b45"
+MEASURES_IN = {
+    HARNESS: MEASURES_IN_HARNESS,
+    SPLITS: ("tier_of_key", "late_files", "photos_in"),
+}
+RULE_FILES = ("tools/verdict.py", "tools/margins.py")
 
 
-def digest(read: Callable[[str], str]) -> str:
-    parts = [f"{name}\n{read(name)}" for name in MEASURE_FILES]
-    text = read(HARNESS)
+def definitions(file: str, text: str, names: tuple[str, ...]) -> list[str]:
     found = {
         node.name: ast.get_source_segment(text, node) or ""
         for node in ast.parse(text).body
         if isinstance(node, ast.FunctionDef | ast.ClassDef)
     }
-    missing = [name for name in MEASURES_IN_HARNESS if name not in found]
+    missing = [name for name in names if name not in found]
     if missing:
-        raise Refused(f"{HARNESS} no longer defines {missing}, which tools/lock.py names")
-    parts += [f"{name}\n{found[name]}" for name in MEASURES_IN_HARNESS]
+        raise Refused(f"{file} no longer defines {missing}, which tools/lock.py names")
+    return [f"{name}\n{found[name]}" for name in names]
+
+
+def digest(read: Callable[[str], str]) -> str:
+    parts = [f"{name}\n{read(name)}" for name in MEASURE_FILES]
+    for file, names in MEASURES_IN.items():
+        parts += definitions(file, read(file), names)
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+def data_digest() -> str:
+    """The data files that decide what is in a pool, as they stand in this checkout."""
+    frozen = LOOP / "splits"
+    late = sorted(frozen.glob("look-alikes-*.json"))
+    named = (REPO / ".private" / "place-words.toml", frozen / "places.json", *late)
+    parts = [
+        f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else '-'}"
+        for path in named
+    ]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def rules_now(track: str) -> str:
+    parts = [(LOOP / name).read_text() for name in RULE_FILES]
+    parts.append(ledger.margins_mark(track) or "")
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
@@ -61,7 +103,8 @@ def at(commit: str) -> str:
 
 
 def now() -> str:
-    return digest(lambda name: (LOOP / name).read_text())
+    code = digest(lambda name: (LOOP / name).read_text())
+    return hashlib.sha256(f"{code}\n{data_digest()}".encode()).hexdigest()
 
 
 def with_files(commit: str, chosen: Iterable[str]) -> str:
@@ -85,6 +128,23 @@ def refuse_change(before: str, after: str, open_attempts: list[str]) -> None:
         )
 
 
+def refuse_rules_change(chosen: Iterable[str], open_attempts: list[str]) -> None:
+    changed = sorted({repo_path(name) for name in RULE_FILES} & set(chosen))
+    if changed and open_attempts:
+        raise Refused(
+            f"{changed} are the rules {open_attempts} will be judged by: close them first. If "
+            "the rule itself is broken, the owner voids the attempt in voids.txt"
+        )
+
+
+def refuse_other_rules(registered: str, track: str) -> None:
+    if registered != rules_now(track):
+        raise Refused(
+            "the verdict's rules (tools/verdict.py, tools/margins.py or the track's margins) "
+            "changed since this attempt was registered, so it cannot be judged by them"
+        )
+
+
 def refuse_stale(
     *, registered: str | None, ladder: str | None, current: str, track: str, tier: str
 ) -> None:
@@ -93,7 +153,7 @@ def refuse_stale(
             "the measures changed since this attempt was registered; it cannot be judged by "
             "them. Close it (`loop record`) and register again"
         )
-    if (ladder or BEFORE_LOCK) != current:
+    if ladder != current:
         flag = "" if tier == "validation" else f" --tier {tier}"
         raise Refused(
             f"{track}'s {tier} null ladder was measured with other measures: "

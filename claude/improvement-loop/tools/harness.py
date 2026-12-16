@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import catalogue
+import configs as track_configs
 import numpy as np
 import splits
 import summarize
@@ -1126,6 +1127,7 @@ def evaluate(world: World, track: str, configs: list[Config], tier: str) -> dict
         "head": os.environ.get("LOOP_HEAD", ""),
         "dirty": os.environ.get("LOOP_DIRTY", ""),
         "tools_sha256": os.environ.get("LOOP_TOOLS_SHA256", ""),
+        "measures": os.environ.get("LOOP_MEASURES", ""),
         "grid": dataclasses.asdict(world.grid),
         "low_priority": {
             "words": list(world.low_priority),
@@ -1133,7 +1135,14 @@ def evaluate(world: World, track: str, configs: list[Config], tier: str) -> dict
             "labels_dropped": dict(sorted(world.labels.dropped.items())),
         },
         "champion": configs[0].name,
-        "configs": {c.name: {"sha": c.source, "null": c.null} for c in configs},
+        "configs": {
+            c.name: {
+                "sha": c.source,
+                "null": c.null,
+                "options_sha256": track_configs.sha256_of(dataclasses.asdict(c)),
+            }
+            for c in configs
+        },
         "seconds": round(time.time() - t0),
         "results": results,
     }

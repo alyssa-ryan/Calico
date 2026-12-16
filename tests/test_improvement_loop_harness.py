@@ -28,6 +28,7 @@ TOOLS = Path(__file__).resolve().parents[1] / "claude" / "improvement-loop" / "t
 sys.path.insert(0, str(TOOLS))
 
 import catalogue  # noqa: E402
+import configs  # noqa: E402
 import disagreement  # noqa: E402
 import harness  # noqa: E402
 import lookalike_coverage  # noqa: E402
@@ -424,8 +425,9 @@ def test_a_config_against_itself_shows_nothing_and_fails(world: harness.World) -
     assert paired["overlap"] == 1.0
     assert paired["precision"]["difference"] == 0
     assert paired["precision"]["interval_90"] == [0.0, 0.0]
-    ladder = [{"sigma": 0.1, "overlap": 1.0, "sd": {"precision": 0.0, "repeat_excess": 0.0}}]
-    assert verdict.decide(TRACK, paired, ladder)["decision"] == "fail"
+    still = dict.fromkeys(("auc_within", "precision", "repeat_excess"), 0.0)
+    ladder = [{"sigma": 0.1, "overlap": 1.0, "sd": still, "sd_centred": still, "se": still}]
+    assert verdict.decide(TRACK, paired, ladder, tier="validation")["decision"] == "fail"
 
 
 def test_a_null_moves_picks_the_same_way_every_time_and_makes_a_ladder(
@@ -447,9 +449,14 @@ def test_a_null_moves_picks_the_same_way_every_time_and_makes_a_ladder(
 def test_the_planted_gain_passes_the_bar_its_own_nulls_set(
     world: harness.World, planted: dict[str, Any]
 ) -> None:
-    nulls = harness.null_configs(YOURS, [0.3], 2)
+    """It moves more picks than any null here, so it is read at the null that moves most."""
+    nulls = harness.null_configs(YOURS, [0.3, 10.0], 2)
     ladder = summarize.ladder(harness.evaluate(world, TRACK, [YOURS, *nulls], "validation"))
-    found = verdict.decide(TRACK, summarize.paired(planted, "general", "yours"), ladder)
+    paired = summarize.paired(planted, "general", "yours")
+    outside = verdict.decide(TRACK, paired, ladder, tier="validation")
+    assert [c["check"] for c in outside["checks"]] == ["outside the ladder"]
+    widest = {**paired, "overlap": min(r["overlap"] for r in ladder)}
+    found = verdict.decide(TRACK, widest, ladder, tier="validation")
     assert found["decision"] == "pass", found["checks"]
 
 
@@ -589,6 +596,18 @@ def test_a_dev_report_holds_devs_keys_and_scores_and_no_other_tiers(
     assert "dev" not in planted
     assert "pick_keys" not in planted["results"]["yours"]["place@10"][0]
     assert set(summarize.two_stage(report, "general", "yours")) == {"auc_within"}
+
+
+def test_a_report_says_what_each_config_does_and_which_measures_read_it(
+    world: harness.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOOP_MEASURES", "m1")
+    renamed = dataclasses.replace(YOURS, name="another", source="x")
+    report = harness.evaluate(world, TRACK, [YOURS, renamed, GENERAL], "dev")
+    does = {name: info["options_sha256"] for name, info in report["configs"].items()}
+    assert does["yours"] == does["another"] == configs.sha256_of(dataclasses.asdict(YOURS))
+    assert does["yours"] != does["general"]
+    assert report["measures"] == "m1"
 
 
 def test_a_null_keeps_no_scores_in_a_dev_report(world: harness.World) -> None:

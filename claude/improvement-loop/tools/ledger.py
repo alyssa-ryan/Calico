@@ -7,6 +7,7 @@ import re
 import tomllib
 from typing import TYPE_CHECKING, Any
 
+import verdict
 from guard import LOOP, REPO, TIERS, TRACKS, Refused
 
 if TYPE_CHECKING:
@@ -18,12 +19,15 @@ REGISTRATIONS = BOOKS / "registrations.jsonl"
 LEDGER = BOOKS / "ledger.jsonl"
 LOOKS = BOOKS / "looks.jsonl"
 BARS = BOOKS / "bars.jsonl"
+MARGINS = BOOKS / "margins.jsonl"
+VOIDS = BOOKS / "voids.txt"
 SPLITS = LOOP / "splits"
 SHIPPED = REPO / "src" / "calico" / "tracks"
 DEV_REPORT = re.compile(rf"reports/(?:{'|'.join(TRACKS)})/dev/[\w.-]+\.json\.gz")
 
 REGISTER_FIELDS = (
     "track",
+    "candidate",
     "hypothesis",
     "change",
     "quick_test",
@@ -31,6 +35,8 @@ REGISTER_FIELDS = (
     "validation_test",
     "pass_rule",
 )
+OPTIONAL_REGISTER_FIELDS = ("guard_lines",)
+PIN_FIELDS = ("candidate", "champion", "ladders", "rules", "measures")
 REVIEW_FIELDS = (
     "review",
     "review_sha256",
@@ -76,19 +82,49 @@ def need(row: dict[str, Any], fields: tuple[str, ...], optional: tuple[str, ...]
 
 
 def check_attempt(row: dict[str, Any]) -> None:
-    need(row, REGISTER_FIELDS)
+    need(row, (*REGISTER_FIELDS, *OPTIONAL_REGISTER_FIELDS), OPTIONAL_REGISTER_FIELDS)
     if row["track"] not in TRACKS:
         raise Refused(f"track {row['track']!r} is not one of {TRACKS}")
+    problem = verdict.line_problem(row["track"], row.get("guard_lines", {}))
+    if problem:
+        raise Refused(problem)
 
 
-def register(row: dict[str, Any], *, review: dict[str, Any], head: str) -> dict[str, Any]:
+def register(
+    row: dict[str, Any], *, review: dict[str, Any], pins: dict[str, Any], head: str
+) -> dict[str, Any]:
     check_attempt(row)
     need(review, REVIEW_FIELDS, UNNEEDED_REVIEW_FIELDS)
+    need(pins, PIN_FIELDS)
     done = read(REGISTRATIONS)
     n = 1 + sum(1 for r in done if r["track"] == row["track"])
-    entry = {**row, **review, "id": f"{row['track']}-{n:03d}", "at": stamp(), "head": head}
+    entry = {
+        **row,
+        **review,
+        **pins,
+        "id": f"{row['track']}-{n:03d}",
+        "at": stamp(),
+        "head": head,
+    }
     append(REGISTRATIONS, entry)
     return entry
+
+
+def voids() -> dict[str, str]:
+    """The attempts the owner has voided, each with why."""
+    out = {}
+    for n, line in enumerate(VOIDS.read_text().splitlines() if VOIDS.exists() else [], 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        attempt, _, why = (part.strip() for part in line.partition("\t"))
+        if not attempt or not why:
+            raise Refused(f"{VOIDS.name} line {n} is not ATTEMPT<tab>reason; the owner corrects it")
+        out[attempt] = why
+    return out
+
+
+def void_of(attempt: str) -> str | None:
+    return voids().get(attempt)
 
 
 def record(
@@ -114,6 +150,18 @@ def record(
         raise Refused(f"{row['id']} was never registered: register before testing")
     if any(r["id"] == row["id"] for r in read(LEDGER)):
         raise Refused(f"{row['id']} already has its ledger row; a tweak is a new registration")
+    void = void_of(row["id"])
+    if decided and void is not None:
+        raise Refused(f"the owner voided {row['id']}: close it as 'fail' with `loop record`")
+    if not decided and has_looked(row["id"]):
+        if void is None:
+            raise Refused(
+                f"{row['id']} had its validation look, so `loop decide` closes it. If the verdict "
+                f"itself is broken, the owner voids it with a line in {VOIDS.name}"
+            )
+        if row["decision"] != "fail":
+            raise Refused("a voided attempt is closed as 'fail'; its look stays spent")
+        row["reason"] = f"void: {void}. {row['reason']}"
     entry = {
         **row,
         "track": reg["track"],
@@ -148,14 +196,7 @@ def bars() -> dict[str, dict[str, Any]]:
 def budget(track: str) -> tuple[int, int]:
     limit = int(bars()[track].get("validation_looks", 0))
     epoch = int(bars()[track].get("validation_epoch", 1))
-    used = sum(
-        1
-        for r in read(LOOKS)
-        if r["track"] == track
-        and r["tier"] == "validation"
-        and r.get("kind", "look") == "look"
-        and r.get("epoch", 1) == epoch
-    )
+    used = sum(r.get("epoch", 1) == epoch for r in validation_looks(track))
     return used, limit
 
 
@@ -174,11 +215,48 @@ def open_attempts(track: str) -> list[str]:
     return [r["id"] for r in read(REGISTRATIONS) if r["track"] == track and r["id"] not in closed]
 
 
+def validation_looks(track: str | None = None) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in read(LOOKS)
+        if r["tier"] == "validation"
+        and r.get("kind", "look") == "look"
+        and track in (None, r["track"])
+    ]
+
+
+def has_looked(attempt: str) -> bool:
+    return any(r.get("attempt") == attempt for r in validation_looks())
+
+
 def look_of(attempt: str) -> dict[str, Any]:
-    mine = [r for r in read(LOOKS) if r.get("attempt") == attempt and r["tier"] == "validation"]
+    mine = [r for r in validation_looks() if r.get("attempt") == attempt]
     if not mine:
         raise Refused(f"{attempt} has had no validation look: run `loop look` first")
     return mine[-1]
+
+
+def quick_of(attempt: str) -> dict[str, Any] | None:
+    """The dev reading that binds an attempt: the first logged for its candidate against its
+    champion by its measures, whichever attempt logged it."""
+    mine = registration(attempt)
+    same = {
+        r["id"]
+        for r in read(REGISTRATIONS)
+        if r["track"] == mine["track"]
+        and r.get("champion") == mine["champion"]
+        and r.get("measures") == mine["measures"]
+        and r.get("candidate", {}).get("options_sha256") == mine["candidate"]["options_sha256"]
+    }
+    return next(
+        (r for r in read(LOOKS) if r.get("kind") == "quick" and r.get("attempt") in same), None
+    )
+
+
+def margins_mark(track: str) -> str | None:
+    """The keyed hash of a track's fixed margins, as last written."""
+    marks = [r["mark"] for r in read(MARGINS) if r["track"] == track and "mark" in r]
+    return marks[-1] if marks else None
 
 
 LADDERS = {"validation": "ladder", "dev": "dev_ladder"}
@@ -201,6 +279,50 @@ def ladder_measures(track: str, tier: str = "validation") -> str | None:
     return None if value is None else str(value)
 
 
+def ladder_champion(track: str, tier: str = "validation") -> str | None:
+    value = bars()[track].get(f"{ladder_name(tier)}_champion")
+    return None if value is None else str(value)
+
+
+def sha256_of(row: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def ladder_rows(track: str, tier: str) -> list[dict[str, Any]]:
+    name = ladder_name(tier)
+    return [r for r in read(BARS) if (r["track"], r["name"]) == (track, name)]
+
+
+def ladder_sha256(track: str, tier: str) -> str:
+    rows = ladder_rows(track, tier)
+    if not rows:
+        raise Refused(f"{track} has no {tier} null ladder")
+    return sha256_of(rows[-1])
+
+
+def pinned_ladder(attempt: dict[str, Any], tier: str) -> list[dict[str, Any]]:
+    """The ladder an attempt was registered with, whatever has been written since."""
+    for row in ladder_rows(attempt["track"], tier):
+        if sha256_of(row) == attempt["ladders"][tier]:
+            return list(row["value"])
+    raise Refused(f"{BARS.name} no longer holds the {tier} ladder it was registered with")
+
+
+NOT_BY_HAND = (
+    *(f"{name}{part}" for name in LADDERS.values() for part in ("", "_measures", "_champion")),
+    "validation_looks",
+    "validation_epoch",
+)
+
+
+def refuse_by_hand(name: str) -> None:
+    if name in NOT_BY_HAND:
+        raise Refused(
+            f"{name!r} is not set by hand: `loop null` writes the ladders, and the budget and the "
+            "epoch change by a patch the owner applies"
+        )
+
+
 def registration(attempt: str) -> dict[str, Any]:
     for row in read(REGISTRATIONS):
         if row["id"] == attempt:
@@ -219,7 +341,7 @@ def may_look(track: str, tier: str, attempt: str | None, *, final: bool = False)
                 "a validation look belongs to a registered attempt of this track that has "
                 "no ledger row yet (--attempt ID)"
             )
-        if any(r.get("attempt") == attempt for r in read(LOOKS)):
+        if has_looked(attempt):
             raise Refused(f"{attempt} has had its look; a tweak is a new registration")
         if not ladder(track):
             raise Refused(f"{track} has no null ladder to judge by: run `loop null {track}`")

@@ -1988,3 +1988,238 @@ def test_a_refusing_review_cannot_be_accepted(owner: Desk) -> None:
 def test_the_route_without_a_receipt_needs_both_files(owner: Desk) -> None:
     with pytest.raises(guard.Refused, match="both"):
         accept_review.main(["--attempt", "a.json"], ask=Owner())
+
+
+def test_an_interval_is_a_jackknife_with_t_on_one_less_than_its_units() -> None:
+    parts = [("a", 3.0, 4.0), ("b", 1.0, 4.0), ("c", 2.0, 4.0)]
+    got = summarize.describe(("a", "b", "c"), summarize.ratio(parts))
+    left_out = [3 / 8, 5 / 8, 4 / 8]
+    se = (2 / 3 * sum((x - 0.5) ** 2 for x in left_out)) ** 0.5
+    assert got["point"] == pytest.approx(0.5)
+    assert got["se"] == pytest.approx(se)
+    assert got["interval_90"] == pytest.approx([0.5 - 2.919986 * se, 0.5 + 2.919986 * se])
+    assert got["interval_99"] == pytest.approx([0.5 - 9.924843 * se, 0.5 + 9.924843 * se])
+    assert got["units"] == 3
+
+
+def test_a_measure_that_rests_on_one_place_has_no_interval() -> None:
+    alone = summarize.describe(("a",), summarize.ratio([("a", 1.0, 2.0)]))
+    assert alone == {"point": 0.5, "units": 1}
+    hollow = summarize.describe(("a", "b"), summarize.ratio([("a", 1.0, 2.0), ("b", 0.0, 0.0)]))
+    assert hollow == {"point": 0.5, "units": 2}
+
+
+def place_pool(unit: str, places: dict[str, dict[str, float]], **over: Any) -> dict[str, Any]:
+    pool = {
+        "unit": unit,
+        "places": places,
+        "picks": 10,
+        "kept_base": 0.1,
+        "kept_picks": 1,
+        "laion_pct": 0.5,
+        "repeat": 0.1,
+        "repeat_random": 0.2,
+        "auc": {},
+        "seconds": 1.0,
+        "pick_rows": [1],
+    }
+    return {**pool, **over}
+
+
+def test_precision_counts_the_places_with_a_rated_pick() -> None:
+    rated = {"a": (6, 12), "b": (3, 6), "c": (4, 5)}
+    pools = [place_pool(p, {p: {"liked": n, "rated": d}}) for p, (n, d) in rated.items()]
+    pools.append(place_pool("d", {"d": {"kept": 1.0}}))
+    got = summarize.summary({"track": TRACK, "results": {"x": {"place@12": pools}}}, "x")
+    assert got["precision"]["units"] == 3
+    assert got["precision"]["photos"] == 23
+    assert got["precision"]["pooled"] == pytest.approx(13 / 23)
+    assert got["precision"]["place_mean"] == pytest.approx((0.5 + 0.5 + 0.8) / 3)
+    assert got["repeat_excess"]["units"] == 4
+
+
+def test_the_auc_within_places_is_a_mean_over_places_with_enough_of_both_answers() -> None:
+    def pool(unit: str, concordant: float, liked: int, other: int) -> dict[str, Any]:
+        return place_pool(
+            unit,
+            {unit: {"rated_in_pool": liked + other, "rated": 2, "liked": 1}},
+            auc={"all": (concordant, liked * other)},
+            classes=[liked, other],
+        )
+
+    pools = [pool("a", 20, 5, 5), pool("b", 90, 10, 10), pool("c", 40, 10, 4)]
+    again = [pool("a", 0, 5, 5)]
+    res = {"place@12": pools, "place@50": again, "500@12": [pool("b", 0, 10, 10)]}
+    got = summarize.summary({"track": TRACK, "results": {"x": res}}, "x")["auc_within"]
+    assert got["point"] == pytest.approx((20 / 25 + 90 / 100) / 2)
+    assert got["place_mean"] == pytest.approx(got["point"])
+    assert got["pooled"] == pytest.approx(110 / 125)
+    assert (got["units"], got["pairs"]) == (2, 125)
+
+
+def test_the_share_of_rated_photos_a_list_showed_is_reported() -> None:
+    pools = [place_pool("a", {"a": {"rated_in_pool": 10.0, "rated": 4.0, "liked": 2.0}})]
+    got = summarize.summary({"track": TRACK, "results": {"x": {"place@12": pools}}}, "x")
+    assert got["rated_shown"]["point"] == pytest.approx(0.4)
+
+
+def session(places: list[str], concordant: float, pairs: float) -> dict[str, Any]:
+    return {
+        "places": places,
+        "concordant": concordant,
+        "pairs": pairs,
+        "unfit_hits": 1,
+        "unfit_n": 2,
+    }
+
+
+def story_set(pool: str, unit: str, places: list[str], repeat: float) -> dict[str, Any]:
+    said = dict.fromkeys(("reuse", "anchor_repeat", "pair_repeat", "within", "siglip"), repeat)
+    return {
+        "pool": pool,
+        "unit": unit,
+        "places": places,
+        "k": 1,
+        "stories": [[0, 1, 2]],
+        "result": said,
+        "random": dict.fromkeys(said, 0.0),
+        "seconds": 1.0,
+    }
+
+
+def story_results(**over: Any) -> dict[str, Any]:
+    sessions = {
+        "s1": session(["a"], 6, 10),
+        "s2": session(["a"], 2, 10),
+        "s3": session(["b"], 9, 10),
+        "s4": session(["c", "d"], 5, 10),
+        "s5": session(["d"], 7, 10),
+    }
+    sets = [
+        story_set("place", "a", ["a"], 0.1),
+        story_set("50", "a", ["a"], 0.3),
+        story_set("place", "b", ["b"], 0.2),
+        story_set("5000", "group#0", ["a", "b"], 0.6),
+    ]
+    finished = {"finished": [1.0, 0.0, 0.5], "finished_places": [["a"], ["a"], ["b"]]}
+    return {"sessions": sessions, "sets": sets, **finished, **over}
+
+
+def story_summary(**over: Any) -> dict[str, Any]:
+    report = {"track": "story-yours", "results": {"x": story_results(**over)}}
+    return summarize.summary(report, "x")
+
+
+def test_story_verdicts_leave_out_all_of_a_places_sessions_together() -> None:
+    got = story_summary()["rated_auc"]
+    assert got["units"] == 3
+    assert got["point"] == pytest.approx(29 / 50)
+    left_out = [21 / 30, 20 / 40, 17 / 30]
+    mean = sum(left_out) / 3
+    se = (2 / 3 * sum((x - mean) ** 2 for x in left_out)) ** 0.5
+    assert got["se"] == pytest.approx(se)
+    assert got["pairs"] == 50
+
+
+def test_finished_stories_are_counted_by_place() -> None:
+    got = story_summary()["finished_beats_swaps"]
+    assert (got["units"], got["stories"]) == (2, 3)
+    assert got["point"] == pytest.approx(0.5)
+
+
+def test_a_places_pools_are_left_out_together_and_a_group_pool_by_its_share() -> None:
+    got = story_summary()["siglip"]
+    assert (got["units"], got["pools"]) == (2, 4)
+    assert got["point"] == pytest.approx(1.2 / 4)
+    without_a = (0.2 + 0.5 * 0.6) / 1.5
+    without_b = (0.1 + 0.3 + 0.5 * 0.6) / 2.5
+    assert got["se"] == pytest.approx(abs(without_a - without_b) / 2)
+
+
+def test_a_report_without_story_places_is_not_read() -> None:
+    old = {k: v for k, v in session(["a"], 1, 2).items() if k != "places"}
+    with pytest.raises(SystemExit, match="run the harness again"):
+        story_summary(sessions={"s1": old})
+
+
+def null_report(moves: dict[str, float]) -> dict[str, Any]:
+    def results(move: float) -> dict[str, Any]:
+        pools = [
+            place_pool(p, {p: {"liked": liked + move, "rated": 20.0}}, pick_rows=[1, 2])
+            for p, liked in (("a", 10.0), ("b", 12.0), ("c", 14.0))
+        ]
+        return {"place@12": pools}
+
+    configs: dict[str, Any] = {"champ": {"null": {}}}
+    found = {"champ": results(0.0)}
+    for n, (name, move) in enumerate(moves.items()):
+        configs[name] = {"null": {"sigma": 0.1, "seed": n + 1}}
+        found[name] = results(move)
+    return {"track": TRACK, "champion": "champ", "configs": configs, "results": found}
+
+
+def test_a_rung_holds_the_nulls_moves_and_their_spread_about_their_own_mean() -> None:
+    (rung,) = summarize.ladder(null_report({"n1": -1.0, "n2": -2.0, "n3": -3.0}))
+    assert rung["nulls"] == 3
+    moves = [-0.05, -0.1, -0.15]
+    assert rung["sd"]["precision"] == pytest.approx((sum(m * m for m in moves) / 3) ** 0.5)
+    assert rung["sd_centred"]["precision"] == pytest.approx(0.05)
+    assert rung["units"]["precision"] == 3
+
+
+def test_a_rungs_spread_is_never_below_the_nulls_own_jackknife_error() -> None:
+    report = null_report({"n1": 0.0, "n2": 0.0})
+    for name, move in (("n1", 2.0), ("n2", -2.0)):
+        report["results"][name]["place@12"][0]["places"]["a"]["liked"] += move
+    (rung,) = summarize.ladder(report)
+    one = summarize.paired(report, "champ", "n1")["precision"]
+    assert one["se"] > abs(one["difference"]) * 0.99
+    assert rung["sd"]["precision"] == pytest.approx(max(abs(one["difference"]), one["se"]))
+
+
+def dev_report() -> dict[str, Any]:
+    places = {p: [f"{p}{i}" for i in range(12)] for p in "abcd"}
+    photos = {
+        p: {"keys": keys, "liked": [i % 2 == 0 for i in range(12)]} for p, keys in places.items()
+    }
+    champion = {p: [float(i % 5) for i in range(12)] for p in places}
+    better = {p: [s + 2.0 * (i % 2 == 0) for i, s in enumerate(v)] for p, v in champion.items()}
+
+    def picks(chosen: list[int]) -> dict[str, Any]:
+        pools = [
+            place_pool(
+                p,
+                {p: {"liked": sum(i % 2 == 0 for i in chosen), "rated": len(chosen)}},
+                pick_keys=[keys[i] for i in chosen],
+                classes=[6, 6],
+                auc={"all": (18, 36)},
+            )
+            for p, keys in places.items()
+        ]
+        return {"place@12": pools}
+
+    return {
+        "track": TRACK,
+        "tier": "dev",
+        "champion": "x",
+        "configs": {"x": {}, "y": {}},
+        "results": {"x": picks([0, 1, 3, 5, 7]), "y": picks([0, 2, 4, 6, 1])},
+        "dev": {"photos": photos, "scores": {"x": champion, "y": better}},
+    }
+
+
+def test_on_dev_a_two_stage_draw_stands_beside_the_interval() -> None:
+    report = dev_report()
+    got = summarize.two_stage(report, "x", "y")
+    assert got == summarize.two_stage(report, "x", "y")
+    assert set(got) == {"precision", "auc_within"}
+    low, high = got["precision"]
+    assert 0 < low < 0.6 < high < 1
+    assert got["auc_within"][0] > 0
+
+
+def test_no_two_stage_draw_off_dev_or_without_devs_photos() -> None:
+    report = dev_report()
+    assert summarize.two_stage({**report, "tier": "validation"}, "x", "y") == {}
+    assert summarize.two_stage({k: v for k, v in report.items() if k != "dev"}, "x", "y") == {}
+    assert summarize.two_stage({**report, "track": "story-yours"}, "x", "y") == {}

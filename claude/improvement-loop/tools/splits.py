@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import datetime as dt
 import hashlib
 import json
 import random
@@ -50,6 +51,23 @@ RULES = {
         "their stories are locked when all three photos are, otherwise in none"
     ),
 }
+
+
+def tier_of_key(cat: catalogue.Catalogue, places: dict[str, str], key: str) -> str | None:
+    """The tier of a photo's place, which is the place of its first path in sorted order."""
+    i = cat.row.get(key)
+    return None if i is None else places.get(str(cat.location[i]))
+
+
+LATE = "look-alikes-*.json"
+
+
+def late_files(frozen: Path) -> list[Path]:
+    return sorted(frozen.glob(LATE))
+
+
+def photos_in(path: Path) -> list[str]:
+    return list(json.loads(path.read_text())["photos"])
 
 
 def originals(cat: catalogue.Catalogue, home: Path) -> dict[str, dict[str, Any]]:
@@ -103,7 +121,58 @@ def near_links(cat: catalogue.Catalogue, keys: set[str]) -> list[tuple[int, int]
     return links
 
 
+def look_alikes(
+    cat: catalogue.Catalogue, labelled: set[str], tiers: dict[str, str], left_out: frozenset[str]
+) -> set[str]:
+    """The photos that are one image, or a near-duplicate within an hour, with a photo another
+    tier holds. Of a pair with a reserved photo, only the other one."""
+    out: set[str] = set()
+    for pair in near_links(cat, labelled):
+        if any(str(cat.location[i]) in left_out for i in pair):
+            continue
+        found = {str(cat.keys[i]): tier_of_key(cat, tiers, str(cat.keys[i])) for i in pair}
+        if None in found.values() or len(set(found.values())) == 1:
+            continue
+        out |= {k for k, t in found.items() if t != "reserved"}
+    return out
+
+
+def write_late(frozen: Path, cat: catalogue.Catalogue, found: set[str], day: str) -> dict[str, Any]:
+    manifest = json.loads((frozen / "places.json").read_text())
+    known = {*manifest["excluded_photos"], *(k for f in late_files(frozen) for k in photos_in(f))}
+    path = frozen / f"look-alikes-{day}.json"
+    if path.exists():
+        raise SystemExit(f"{path.name} is already written, and it is never rewritten")
+    new = sorted(found - known)
+    if not new:
+        return {"file": None, "photos": {}}
+    tiers = [tier_of_key(cat, manifest["places"], k) for k in new]
+    write(path, {"snapshot": cat.snapshot, "rule": RULES["look_alikes"], "photos": new})
+    return {"file": path.name, "photos": dict(sorted(collections.Counter(tiers).items()))}
+
+
+def late() -> dict[str, Any]:
+    import harness
+
+    eng = catalogue.engine()
+    cat = catalogue.load(eng)
+    lab = labels.load(eng)
+    tiers = json.loads((FROZEN / "places.json").read_text())["places"]
+    edited = {str(v["original"]) for v in originals(cat, eng.settings.home).values()} - {"None"}
+    photos = edited | {r.key for r in lab.taste} | {a.key for a in lab.anchors}
+    photos |= {g.key for g in lab.legacy} | {v.key for v in lab.same_view}
+    photos |= {k for s in lab.stories for k in s.keys} | {k for f in lab.finished for k in f if k}
+    photos |= {k for k in cat.row if tier_of_key(cat, tiers, k) == "reserved"}
+    out = harness.places_left_out(tiers, harness.low_priority_words(), harness.left_out_words())
+    return write_late(
+        FROZEN, cat, look_alikes(cat, photos, tiers, out), f"{dt.datetime.now(dt.UTC):%Y-%m-%d}"
+    )
+
+
 def main() -> None:
+    if "--look-alikes" in sys.argv:
+        sys.stdout.write(json.dumps(late()) + "\n")
+        return
     dry = "--dry" in sys.argv
     add = "--add" in sys.argv
     out_dir = FROZEN
@@ -256,7 +325,7 @@ def add_new(drawn: Path, frozen: Path) -> list[str]:
         return {
             f.relative_to(folder).as_posix(): f
             for f in sorted(folder.rglob("*.json"))
-            if f.is_file()
+            if f.is_file() and not f.match(LATE)
         }
 
     was, now = files(frozen), files(drawn)

@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import random
+import re
+import sqlite3
 import sys
 import time
 import tomllib
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import catalogue
 import numpy as np
+import splits
 import summarize
 
 from calico.domain import SelectionRequest
@@ -26,7 +29,7 @@ from calico.models.taste import fit_taste, taste_probability
 from calico.selection.context import FeatureView, TaskContext, Trace
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from numpy.typing import NDArray
 
@@ -37,7 +40,7 @@ TIERS = ("dev", "validation", "locked")
 TRAINS_WITH = {"dev": ("validation",), "validation": ("dev",), "locked": ("dev", "validation")}
 REPORTS = catalogue.LOOP / "reports"
 TRACKS = catalogue.LOOP / "tracks"
-PRIORITIES = Path(__file__).with_name("priorities.toml")
+PLACE_WORDS = catalogue.REPO / ".private" / "place-words.toml"
 
 
 @dataclass(frozen=True)
@@ -215,12 +218,56 @@ class WithAesthetic:
         return versions
 
 
+def place_words(kind: str) -> tuple[str, ...]:
+    try:
+        return tuple(tomllib.loads(PLACE_WORDS.read_text())[kind])
+    except FileNotFoundError:
+        why = "there is no such file"
+    except KeyError:
+        why = f"it has no {kind!r} list"
+    raise SystemExit(
+        f"{PLACE_WORDS}: {why}. It says which places the loop leaves out, as "
+        'low_priority = ["word"] and left_out = ["word"]'
+    )
+
+
 def low_priority_words() -> tuple[str, ...]:
-    return tuple(tomllib.loads(PRIORITIES.read_text())["low_priority"])
+    return place_words("low_priority")
+
+
+def left_out_words() -> tuple[str, ...]:
+    return place_words("left_out")
+
+
+def file_number(name: str) -> str | None:
+    runs = re.findall(r"\d{3,}", name)
+    return (runs[0].lstrip("0") or "0") if runs else None
+
+
+def file_numbers(home: Path) -> dict[str, str | None]:
+    """Each photo's number in its file name, read from a plain file before a curated one."""
+    con = sqlite3.connect(f"file:{home}/catalog.sqlite?mode=ro", uri=True)
+    rows = sorted(con.execute("select path, content_key from photos"))
+    con.close()
+    out: dict[str, str | None] = {}
+    for curated in (False, True):
+        for path, key in rows:
+            named = Path(path)
+            if curated == any(catalogue.CURATION.match(f) for f in named.parts[:-1]):
+                out.setdefault(key, file_number(named.stem))
+    return out
 
 
 def is_low_priority(place: str, words: tuple[str, ...]) -> bool:
     return any(w.casefold() in place.casefold() for w in words)
+
+
+def places_left_out(
+    places: Iterable[str], low_priority: tuple[str, ...], left_out: tuple[str, ...]
+) -> frozenset[str]:
+    return frozenset(
+        p for p in places if is_low_priority(p, left_out) and not is_low_priority(p, low_priority)
+    )
 
 
 class Labels:
@@ -229,11 +276,14 @@ class Labels:
         splits: Path,
         low_priority: tuple[str, ...] = (),
         place_of: Callable[[str], str] = lambda key: "",
+        number_of: Callable[[str], str | None] = lambda key: None,
     ) -> None:
         self.splits = splits
         self.low_priority = low_priority
         self.place_of = place_of
+        self.number_of = number_of
         self.dropped: dict[str, int] = {}
+        self.kept: dict[str, dict[str, int]] = {}
 
     def read(self, tier: str, name: str) -> dict[str, Any]:
         path = self.splits / tier / f"{name}.json"
@@ -250,7 +300,24 @@ class Labels:
                 data[name_] = [r for r in rows if not self._low(r, columns)]
                 if len(data[name_]) < len(rows):
                     self.dropped[f"{tier}/{name}:{name_}"] = len(rows) - len(data[name_])
+        if "kept" in data:
+            confirmed = [r for r in data["kept"] if self._confirmed(r)]
+            sure = {r["original"] for r in confirmed}
+            data["unconfirmed"] = [r for r in data["kept"] if r["original"] not in sure]
+            data["kept"] = confirmed
+            unsure = {r["original"] for r in data["unconfirmed"]}
+            self.kept[tier] = {"originals": len(sure), "unconfirmed": len(unsure)}
         return data
+
+    def _confirmed(self, row: dict[str, Any]) -> bool:
+        if row["edit"] == row["original"]:
+            return True
+        number = self.number_of(row["edit"])
+        return (
+            row["how"] == "same time"
+            and number is not None
+            and number == self.number_of(row["original"])
+        )
 
     def _low(self, row: Any, columns: list[str] | None) -> bool:
         if isinstance(row, dict):
@@ -275,28 +342,34 @@ class World:
         self,
         eng: Any,
         cat: catalogue.Catalogue,
-        splits: Path,
+        frozen: Path,
         cache: Path,
         grid: Grid,
         low_priority: tuple[str, ...] = (),
+        left_out: tuple[str, ...] = (),
     ) -> None:
         self.eng = eng
         self.cat = cat
         self.grid = grid
         self.cache = cache
-        places = json.loads((splits / "places.json").read_text())
+        places = json.loads((frozen / "places.json").read_text())
         self.tier_of: dict[str, str] = places["places"]
         self.low_priority = low_priority
         self.low_places = frozenset(p for p in self.tier_of if is_low_priority(p, low_priority))
+        self.places_left_out = places_left_out(self.tier_of, low_priority, left_out)
         self.labels = Labels(
-            splits,
+            frozen,
             low_priority,
             lambda key: str(cat.location[cat.row[key]]) if key in cat.row else "",
+            file_numbers(eng.settings.home).get,
         )
-        left_out = set(places["excluded_photos"]) | set(places["derived_photos"])
+        self.since = {k for f in splits.late_files(frozen) for k in splits.photos_in(f)}
+        photos_out = self.since | {*places["excluded_photos"], *places["derived_photos"]}
         usable = np.array(
             [
-                self.tier_of.get(str(p), "reserved") != "reserved" and str(k) not in left_out
+                self.tier(str(k)) not in (None, "reserved")
+                and str(p) not in self.places_left_out
+                and str(k) not in photos_out
                 for k, p in zip(cat.keys, cat.location, strict=True)
             ]
         )
@@ -314,6 +387,19 @@ class World:
         self.laion = np.load(laion) if laion.exists() else None
         self.kinds = self._kinds()
         self._viewed: tuple[Any, Any] | None = None
+
+    def tier(self, key: str) -> str | None:
+        return splits.tier_of_key(self.cat, self.tier_of, key)
+
+    def left_out(self) -> dict[str, Any]:
+        strange = [p.location for p in self.photo_of.values() if p.location not in self.tier_of]
+        return {
+            "places": sorted(self.places_left_out),
+            "places_in_no_tier": {"places": len(set(strange)), "photos": len(strange)},
+            "photos_without_features": sum(k not in self.cat.row for k in self.photo_of),
+            "look_alikes_since_the_freeze": len(self.since),
+            "kept": dict(sorted(self.labels.kept.items())),
+        }
 
     def _kinds(self) -> dict[str, np.ndarray]:
         path = self.cache / "kinds.npz"
@@ -348,9 +434,15 @@ class World:
 
 def open_world(grid: Grid) -> World:
     eng = catalogue.engine()
-    splits = Path(os.environ.get("LOOP_SPLITS", catalogue.LOOP / "splits"))
+    frozen = Path(os.environ.get("LOOP_SPLITS", catalogue.LOOP / "splits"))
     return World(
-        eng, catalogue.load(eng), splits, catalogue.cache_dir(), grid, low_priority_words()
+        eng,
+        catalogue.load(eng),
+        frozen,
+        catalogue.cache_dir(),
+        grid,
+        low_priority_words(),
+        left_out_words(),
     )
 
 
@@ -617,22 +709,39 @@ class Runner:
         return self.task.scorer(ctx, self.options, include=include)
 
 
-def strongest_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]:
+def dev_keys(world: World, rows: list[int]) -> list[str | None]:
+    """The photos' keys, and None for one another tier holds."""
+    return [k if world.tier(k) == "dev" else None for k in world.keys(np.asarray(rows, dtype=int))]
+
+
+def first_of_their_view(world: World, rows: list[int]) -> list[bool]:
+    return [not any(same_subject(world.cat, i, j) for j in rows[:n]) for n, i in enumerate(rows)]
+
+
+def strongest_eval(
+    world: World, configs: list[Config], tier: str, dev: dict[str, Any] | None = None
+) -> dict[str, Any]:
     grid, cat = world.grid, world.cat
     ratings = world.labels.ratings(tier)
-    kept = world.labels.read(tier, "strongest-general")["kept"]
+    read = world.labels.read(tier, "strongest-general")
     count = len(cat.keys)
-    rated, good, is_kept = (np.zeros(count, dtype=bool) for _ in range(3))
+    rated, good, is_kept, unsure = (np.zeros(count, dtype=bool) for _ in range(4))
     for r in ratings:
         if r["key"] in cat.row:
             rated[cat.row[r["key"]]] = True
             good[cat.row[r["key"]]] = bool(r["liked"])
-    for k_ in kept:
-        if k_["original"] in cat.row:
-            is_kept[cat.row[k_["original"]]] = True
+    for name, mark in (("kept", is_kept), ("unconfirmed", unsure)):
+        for r in read[name]:
+            if r["original"] in cat.row:
+                mark[cat.row[r["original"]]] = True
     burst = world.eng.task("best").parse_options({})
     mates = burst_mates(world, is_kept, burst.burst_window_seconds, burst.burst_similarity)
     credited = is_kept | mates
+    passed_over = ~(
+        credited
+        | unsure
+        | burst_mates(world, unsure, burst.burst_window_seconds, burst.burst_similarity)
+    )
     labelled = rated | is_kept
     tier_places = sorted(
         p
@@ -678,7 +787,7 @@ def strongest_eval(world: World, configs: list[Config], tier: str) -> dict[str, 
         if not judged:
             continue
         base = float(is_kept[rows].mean())
-        others = rows[~credited[rows]]
+        others = rows[passed_over[rows]]
         first = True
         for k in grid.outputs:
             if k > grid.max_share * len(rows):
@@ -701,6 +810,7 @@ def strongest_eval(world: World, configs: list[Config], tier: str) -> dict[str, 
                     place["kept"] += is_kept[i]
                 for i in judged:
                     by_place[str(cat.location[i])]["kept_in_pool"] += is_kept[i]
+                    by_place[str(cat.location[i])]["rated_in_pool"] += rated[i]
                 laion = None
                 if world.laion is not None and picks:
                     vals = world.laion[rows]
@@ -737,7 +847,22 @@ def strongest_eval(world: World, configs: list[Config], tier: str) -> dict[str, 
                     "auc": aucs,
                     "seconds": round(seconds, 2),
                     "seconds_parts": round(parts, 2),
+                    "unconfirmed": int(unsure[rows].sum()),
                 }
+                if dev is not None and not c.null:
+                    entry["pick_keys"] = dev_keys(world, picks)
+                    entry["pick_first"] = first_of_their_view(world, picks)
+                if kind == "place":
+                    liked = sum(bool(good[i]) for i in mine)
+                    entry["classes"] = [liked, len(mine) - liked]
+                if dev is not None and kind == "place" and first and not c.null:
+                    dev["photos"][unit] = {
+                        "keys": world.keys(rows),
+                        "liked": [bool(good[i]) if rated[i] else None for i in rows],
+                    }
+                    dev["scores"].setdefault(c.name, {})[unit] = [
+                        round(scores[int(i)], 5) if int(i) in scores else None for i in rows
+                    ]
                 if kind == "place" and first:
                     entry["kept_auc"] = auc(
                         [scores[i] for i in rows[is_kept[rows]] if i in scores],
@@ -785,21 +910,21 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
     rated_places = {r["place"] for r in world.labels.ratings(tier)} if yours else set()
     folds = fold_map(tier, sorted({*tier_places, *rated_places}), grid.folds)
 
-    sets_grid: list[tuple[str, str, np.ndarray, str]] = []
+    sets_grid: list[tuple[str, str, np.ndarray, list[str]]] = []
     rng = np.random.default_rng(SEED)
     for p in tier_places:
         rows = world.by_place[p]
-        sets_grid.append(("place", p, rows, p))
+        sets_grid.append(("place", p, rows, [p]))
         for size in grid.windows:
             if len(rows) >= size * 2:
                 start = int(rng.integers(0, len(rows) - size))
-                sets_grid.append((str(size), p, rows[start : start + size], p))
+                sets_grid.append((str(size), p, rows[start : start + size], [p]))
     for n, group in enumerate(pack(tier_places, world, SEED)):
         rows = np.concatenate([world.by_place[p] for p in group])
         if len(rows) >= grid.group_min:
-            sets_grid.append((str(grid.group), f"group#{n}", rows, group[0]))
+            sets_grid.append((str(grid.group), f"group#{n}", rows, group))
     if grid.whole and tier_places:
-        sets_grid.append(("whole", "whole", np.flatnonzero(world.usable), tier_places[0]))
+        sets_grid.append(("whole", "whole", np.flatnonzero(world.usable), tier_places))
     chance: dict[tuple[str, str, int], dict[str, float]] = {}
 
     out: dict[str, Any] = {}
@@ -809,7 +934,7 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
         sessions: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
         for s in stories["stories"]:
             sessions[s["session"]].append(s)
-        per_session = {}
+        per_session: dict[str, dict[str, Any]] = {}
         for sid, rated in sorted(sessions.items()):
             progress(f"{c.name}: session {sid}, {len(rated)} stories")
             places = sorted({place_of(k) for s in rated for k in s["keys"] if k in cat.row})
@@ -830,6 +955,7 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
                     hits += unfit_located(scorer, trio, marks, grid.swaps)
             concordant, pairs = auc(pos, neg)
             per_session[sid] = {
+                "places": places,
                 "works": len(pos),
                 "doesnt": len(neg),
                 "concordant": concordant,
@@ -838,6 +964,7 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
                 "unfit_n": tried,
             }
         finished = []
+        finished_places = []
         for keys in stories["finished"]:
             places = sorted({place_of(k) for k in keys})
             rows = np.concatenate([world.by_place[p] for p in places if p in world.by_place])
@@ -850,20 +977,28 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
             swaps = [s for side in fs.swaps for s in side]
             if swaps:
                 finished.append(float(np.mean([fs.score > s for s in swaps])))
+                finished_places.append(places)
         sets = []
-        for kind, unit, rows, p in sets_grid:
+        for kind, unit, rows, at in sets_grid:
             progress(f"{c.name}: made stories over {kind}, {len(rows)} photos")
             for k in grid.outputs:
                 if 3 * k > grid.max_share * len(rows):
                     continue
-                made, seconds = runner.stories(rows, k, fits.without({fits.fold(p)}))
+                made, seconds = runner.stories(rows, k, fits.without({fits.fold(at[0])}))
                 mark = (kind, unit, k)
                 if mark not in chance:
                     chance[mark] = random_sets(world, rows, k, rng)
+                keys = (
+                    {"keys": [dev_keys(world, story) for story in made]}
+                    if tier == "dev" and not c.null
+                    else {}
+                )
                 sets.append(
                     {
+                        **keys,
                         "pool": kind,
                         "unit": unit,
+                        "places": at,
                         "size": len(rows),
                         "k": k,
                         "seconds": round(seconds, 2),
@@ -890,6 +1025,7 @@ def story_eval(world: World, configs: list[Config], tier: str) -> dict[str, Any]
             "unfit_stories": marked,
             "finished_beats_swaps": float(np.mean(finished)) if finished else None,
             "finished": finished,
+            "finished_places": finished_places,
             "sets": sets,
         }
     return out
@@ -948,17 +1084,41 @@ def random_sets(
     return {key: float(np.mean([d[key] for d in draws])) for key in draws[0]}
 
 
+def trained_on(world: World, configs: list[Config], tier: str) -> list[dict[str, Any]]:
+    """What a Yours judged on this tier learned from the others: never which photos."""
+    if not any(c.template == "yours" for c in configs):
+        return []
+    out = []
+    for other in TRAINS_WITH[tier]:
+        rows = world.labels.ratings(other)
+        keys = "\n".join(sorted(str(r["key"]) for r in rows))
+        out.append(
+            {
+                "tier": other,
+                "photos": len(rows),
+                "places": len({r["place"] for r in rows}),
+                "sha256": hashlib.sha256(keys.encode()).hexdigest(),
+            }
+        )
+    return out
+
+
 def evaluate(world: World, track: str, configs: list[Config], tier: str) -> dict[str, Any]:
     if any(c.track != track for c in configs):
         raise SystemExit("every config must be for the track evaluated")
     if len({c.name for c in configs}) != len(configs):
         raise SystemExit("two configs share a name")
     t0 = time.time()
+    dev: dict[str, Any] | None = None
     if track.startswith("strongest"):
-        results = strongest_eval(world, configs, tier)
+        dev = {"photos": {}, "scores": {}} if tier == "dev" else None
+        results = strongest_eval(world, configs, tier, dev)
     else:
         results = story_eval(world, configs, tier)
     return {
+        **({} if dev is None else {"dev": dev}),
+        "trained_on": trained_on(world, configs, tier),
+        "left_out": world.left_out(),
         "track": track,
         "tier": tier,
         "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),

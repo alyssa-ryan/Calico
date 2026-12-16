@@ -31,6 +31,7 @@ import catalogue  # noqa: E402
 import disagreement  # noqa: E402
 import harness  # noqa: E402
 import lookalike_coverage  # noqa: E402
+import splits  # noqa: E402
 import summarize  # noqa: E402
 import verdict  # noqa: E402
 
@@ -93,6 +94,9 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> harness.World:
                 captured_at=datetime(2024, 1 + n, 1, 8) + timedelta(minutes=20 * i),
                 camera=f.SANDBOX_CAMERA,
             )
+    twice = archive / "Zeta - 2024" / "00.jpg"
+    twice.parent.mkdir()
+    twice.write_bytes((archive / "Depot - 2024" / "00.jpg").read_bytes())
     settings = Settings(
         home=root / "home",
         embedder="tiny",
@@ -107,14 +111,14 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> harness.World:
     eng = Engine.open(settings)
     eng.indexer.index([archive])
     cat = catalogue.build(eng)
-    splits = root / "splits"
-    write_splits(splits, cat)
-    made = harness.World(eng, cat, splits, catalogue.cache_dir(), GRID, LOW_PRIORITY)
+    frozen = root / "splits"
+    write_splits(frozen, cat)
+    made = harness.World(eng, cat, frozen, catalogue.cache_dir(), GRID, LOW_PRIORITY)
     patch.undo()
     return made
 
 
-def write_splits(splits: Path, cat: catalogue.Catalogue) -> None:
+def write_splits(frozen: Path, cat: catalogue.Catalogue) -> None:
     direction = np.random.default_rng(7).standard_normal(cat.clip.shape[1])
     along = cat.clip @ direction
     ratings: dict[str, list[dict[str, Any]]] = {t: [] for t in harness.TIERS}
@@ -127,16 +131,24 @@ def write_splits(splits: Path, cat: catalogue.Catalogue) -> None:
             {"key": str(cat.keys[i]), "liked": bool(along[i] > middle), "place": place}
             for i in here
         ]
-    splits.mkdir()
-    (splits / "places.json").write_text(
+    frozen.mkdir()
+    (frozen / "places.json").write_text(
         json.dumps({"places": PLACES, "excluded_photos": [], "derived_photos": []})
     )
     for tier in harness.TIERS:
-        (splits / tier).mkdir()
+        (frozen / tier).mkdir()
         files = {
             "strongest-yours": {"ratings": ratings[tier]},
             "strongest-general": {
-                "kept": [{"original": r["key"], "place": r["place"]} for r in ratings[tier][::7]]
+                "kept": [
+                    {
+                        "original": r["key"],
+                        "edit": r["key"],
+                        "how": "same file",
+                        "place": r["place"],
+                    }
+                    for r in ratings[tier][::7]
+                ]
             },
             "story-yours": {
                 "stories": [],
@@ -151,7 +163,7 @@ def write_splits(splits: Path, cat: catalogue.Catalogue) -> None:
             },
         }
         for name, data in files.items():
-            (splits / tier / f"{name}.json").write_text(json.dumps(data))
+            (frozen / tier / f"{name}.json").write_text(json.dumps(data))
 
 
 @pytest.fixture(scope="module")
@@ -283,6 +295,7 @@ def test_a_set_of_stories_shorter_than_asked_is_reported() -> None:
         return {
             "pool": "place",
             "unit": unit,
+            "places": [unit],
             "k": k,
             "stories": [[0, 1, 2]] * n,
             "result": same,
@@ -537,3 +550,290 @@ def test_the_two_arms_are_the_photos_only_one_list_shows() -> None:
         "champion": [("Mill", 1)],
         "candidate": [("Mill", 4)],
     }
+
+
+def test_a_place_pool_says_how_many_rated_photos_it_ranked(planted: dict[str, Any]) -> None:
+    for pool in planted["results"]["yours"]["place@10"]:
+        liked, other = pool["classes"]
+        assert liked + other == EACH
+        assert pool["auc"]["all"][1] == liked * other
+        assert pool["places"][pool["unit"]]["rated_in_pool"] == EACH
+    found = summarize.paired(planted, "general", "yours")["auc_within"]
+    assert found["difference"] > 0.2
+    assert found["interval_90"][0] > 0
+    assert found["units"] == 3
+
+
+def test_a_dev_report_holds_devs_keys_and_scores_and_no_other_tiers(
+    world: harness.World, planted: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(world, "grid", dataclasses.replace(GRID, whole=True))
+    report = harness.evaluate(world, TRACK, [GENERAL, YOURS], "dev")
+    here = {str(k) for k in world.cat.keys[world.cat.location == "Depot"]}
+    dev = here | {str(k) for k in world.cat.keys[world.cat.location == "Depot museum"]}
+    assert list(report["dev"]["photos"]) == ["Depot"]
+    photos = report["dev"]["photos"]["Depot"]
+    assert set(photos["keys"]) == here
+    assert {type(x) for x in photos["liked"]} == {bool}
+    for name in ("general", "yours"):
+        assert len(report["dev"]["scores"][name]["Depot"]) == EACH
+    (place,) = report["results"]["yours"]["place@10"]
+    assert set(place["pick_keys"]) <= here
+    assert len(place["pick_keys"]) == len(place["pick_first"]) == len(place["pick_rows"])
+    assert place["pick_first"][0] is True
+    (whole,) = report["results"]["yours"]["whole@10"]
+    assert set(whole["pick_keys"]) - {None} <= dev
+    assert None in whole["pick_keys"]
+    others = {str(k) for k in world.cat.keys} - dev
+    assert not [k for k in others if k in json.dumps(report)]
+    assert "dev" not in planted
+    assert "pick_keys" not in planted["results"]["yours"]["place@10"][0]
+    assert set(summarize.two_stage(report, "general", "yours")) == {"auc_within"}
+
+
+def test_a_null_keeps_no_scores_in_a_dev_report(world: harness.World) -> None:
+    nulls = harness.null_configs(YOURS, [1.0], 1)
+    report = harness.evaluate(world, TRACK, [YOURS, *nulls], "dev")
+    assert set(report["dev"]["scores"]) == {"yours"}
+    assert "pick_keys" not in report["results"]["null-1-1"]["place@10"][0]
+
+
+def test_another_tiers_training_rows_are_a_count_and_a_hash(
+    world: harness.World, planted: dict[str, Any]
+) -> None:
+    report = harness.evaluate(world, TRACK, [GENERAL, YOURS], "dev")
+    (trained,) = report["trained_on"]
+    assert (trained["tier"], trained["photos"], trained["places"]) == ("validation", 3 * EACH, 3)
+    assert set(trained) == {"tier", "photos", "places", "sha256"}
+    assert [t["tier"] for t in planted["trained_on"]] == ["dev"]
+    general = harness.evaluate(world, TRACK, [GENERAL], "dev")
+    assert general["trained_on"] == []
+
+
+def remade(world: harness.World, frozen: Path, **over: Any) -> harness.World:
+    return harness.World(
+        world.eng, world.cat, frozen, world.cache, GRID, over.pop("low", LOW_PRIORITY), **over
+    )
+
+
+@pytest.fixture
+def other_splits(world: harness.World, tmp_path: Path) -> Path:
+    write_splits(tmp_path / "splits", world.cat)
+    return tmp_path / "splits"
+
+
+def test_a_place_left_out_is_in_no_pool(world: harness.World, other_splits: Path) -> None:
+    assert "Quarry" in world.by_place
+    without = remade(world, other_splits, left_out=("quarry", "museum"))
+    assert "Quarry" not in without.by_place
+    assert not without.usable[without.cat.location == "Quarry"].any()
+    assert "Mill Museum" in without.by_place
+    report = harness.evaluate(without, TRACK, [GENERAL], "validation")
+    assert report["left_out"]["places"] == ["Quarry"]
+
+
+def test_a_look_alike_found_after_the_freeze_is_in_no_pool(
+    world: harness.World, other_splits: Path
+) -> None:
+    key = str(world.cat.keys[0])
+    (other_splits / "look-alikes-2026-12-15.json").write_text(json.dumps({"photos": [key]}))
+    found = remade(world, other_splits)
+    assert not found.usable[0]
+    assert int(world.usable.sum()) == int(found.usable.sum()) + 1
+    assert found.left_out()["look_alikes_since_the_freeze"] == 1
+
+
+def test_a_report_counts_the_places_no_tier_holds(world: harness.World, other_splits: Path) -> None:
+    places = json.loads((other_splits / "places.json").read_text())
+    del places["places"]["Quarry"]
+    (other_splits / "places.json").write_text(json.dumps(places))
+    left = remade(world, other_splits).left_out()
+    assert left["places_in_no_tier"] == {"places": 1, "photos": EACH}
+    assert world.left_out()["places_in_no_tier"] == {"places": 0, "photos": 0}
+
+
+def test_a_photo_the_catalogue_lacks_is_counted_as_left_out(
+    world: harness.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert world.left_out()["photos_without_features"] == 0
+    (one, *_) = world.photo_of.values()
+    strange = dataclasses.replace(one, content_key="new", location="Elsewhere")
+    monkeypatch.setitem(world.photo_of, "new", strange)
+    left = world.left_out()
+    assert left["places_in_no_tier"] == {"places": 1, "photos": 1}
+    assert left["photos_without_features"] == 1
+
+
+def test_a_kept_original_counts_when_its_file_number_confirms_it(tmp_path: Path) -> None:
+    numbers = {"o1": "1234", "e1": "1234", "o2": "1235", "e2": "9", "o3": None, "e3": None}
+    rows = [
+        {"original": "same", "edit": "same", "how": "same file", "place": "Mill"},
+        {"original": "o1", "edit": "e1", "how": "same time", "place": "Mill"},
+        {"original": "o1", "edit": "e2", "how": "same time", "place": "Mill"},
+        {"original": "o2", "edit": "e2", "how": "same time", "place": "Mill"},
+        {"original": "o3", "edit": "e3", "how": "same time", "place": "Mill"},
+        {"original": "o1", "edit": "e1", "how": "look, no time", "place": "Mill"},
+    ]
+    (tmp_path / "dev").mkdir()
+    (tmp_path / "dev" / "strongest-general.json").write_text(json.dumps({"kept": rows}))
+    labels = harness.Labels(tmp_path, number_of=numbers.get)
+    data = labels.read("dev", "strongest-general")
+    assert [(r["original"], r["edit"]) for r in data["kept"]] == [("same", "same"), ("o1", "e1")]
+    assert {r["original"] for r in data["unconfirmed"]} == {"o2", "o3"}
+    assert labels.kept == {"dev": {"originals": 2, "unconfirmed": 2}}
+
+
+def test_an_unconfirmed_original_is_neither_kept_nor_passed_over(
+    world: harness.World, other_splits: Path
+) -> None:
+    path = other_splits / "validation" / "strongest-general.json"
+    data = json.loads(path.read_text())
+    data["kept"] = [
+        {**r, "edit": "gone", "how": "same time"} if r["place"] == "Mill" else r
+        for r in data["kept"]
+    ]
+    path.write_text(json.dumps(data))
+    report = harness.evaluate(remade(world, other_splits), TRACK, [GENERAL], "validation")
+    pools = {p["unit"]: p for p in report["results"]["general"]["place@10"]}
+    assert pools["Mill"]["kept_auc"] == (0.0, 0.0)
+    assert pools["Mill"]["unconfirmed"] == 5
+    assert pools["Harbor"]["kept_auc"][1] > 0
+    assert report["left_out"]["kept"]["validation"] == {"originals": 8, "unconfirmed": 5}
+
+
+@pytest.mark.parametrize(
+    ("name", "number"),
+    [
+        ("DSC_01234", "1234"),
+        ("IMG_0042-Edit-2048", "42"),
+        ("print 7", None),
+        ("20240101_0042", "20240101"),
+    ],
+)
+def test_a_files_number_is_its_first_run_of_three_digits(name: str, number: str | None) -> None:
+    assert harness.file_number(name) == number
+
+
+def test_every_photos_number_is_read_from_its_plain_file(world: harness.World) -> None:
+    numbers = harness.file_numbers(world.eng.settings.home)
+    assert set(numbers) == {str(k) for k in world.cat.keys}
+
+
+def test_the_place_words_are_private_and_the_loop_refuses_without_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harness, "PLACE_WORDS", tmp_path / "place-words.toml")
+    with pytest.raises(SystemExit, match=r"place-words\.toml"):
+        harness.low_priority_words()
+    (tmp_path / "place-words.toml").write_text('low_priority = ["museum"]\nleft_out = ["x"]\n')
+    assert (harness.low_priority_words(), harness.left_out_words()) == (("museum",), ("x",))
+    (tmp_path / "place-words.toml").write_text('low_priority = ["museum"]\n')
+    with pytest.raises(SystemExit, match="left_out"):
+        harness.left_out_words()
+
+
+def test_a_photo_is_in_the_tier_of_its_first_path(world: harness.World) -> None:
+    """The archive holds one file twice, at Depot and at Zeta: it is one photo, at Depot."""
+    key = str(world.cat.keys[world.cat.location == "Depot"][0])
+    assert "Zeta" not in set(world.cat.location.tolist())
+    assert splits.tier_of_key(world.cat, {"Depot": "dev", "Zeta": "locked"}, key) == "dev"
+    assert splits.tier_of_key(world.cat, {"Zeta": "locked"}, key) is None
+    assert splits.tier_of_key(world.cat, {"Depot": "dev"}, "gone") is None
+
+
+def test_a_story_report_says_which_places_each_number_is_from(
+    world: harness.World, other_splits: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = other_splits / "validation" / "story-yours.json"
+    data = json.loads(path.read_text())
+    by_place = {
+        p: [str(k) for k in world.cat.keys[world.cat.location == p]] for p in ("Mill", "Harbor")
+    }
+    data["stories"] = [
+        {
+            "session": f"{place}-{n}",
+            "keys": keys[3 * n : 3 * n + 3],
+            "works": n == 0,
+            "unfit": [],
+            "place": place,
+        }
+        for place, keys in by_place.items()
+        for n in range(2)
+    ]
+    data["finished"] = [by_place["Mill"][:3]]
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(world.eng, "models", WithGeneralAesthetic(world.eng.models))
+    story = harness.Config(track="story-general", name="s", task="triptych", template="general")
+    made = remade(world, other_splits)
+    monkeypatch.setattr(made, "grid", dataclasses.replace(GRID, outputs=(2,)))
+    report = harness.evaluate(made, "story-general", [story], "validation")
+    res = report["results"]["s"]
+    assert {k: v["places"] for k, v in res["sessions"].items()} == {
+        f"{p}-{n}": [p] for p in by_place for n in range(2)
+    }
+    assert {tuple(s["places"]) for s in res["sets"]} == {("Mill",), ("Harbor",)}
+    assert len(res["finished_places"]) == len(res["finished"])
+    assert "keys" not in res["sets"][0]
+    assert summarize.summary(report, "s")["siglip"]["units"] == 2
+
+
+def four_photos() -> catalogue.Catalogue:
+    """0 and 1 are one image at two places; 2 and 3 are not."""
+    clip = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.6, 0.8]], dtype=np.float32)
+    nothing = np.zeros((4, 0), dtype=np.float32)
+    return catalogue.Catalogue(
+        snapshot="made-up",
+        keys=np.array(["a", "b", "c", "d"]),
+        location=np.array(["Mill", "Depot", "Mill", "Depot"]),
+        collection=np.array([""] * 4),
+        captured=np.array([0.0, 10.0, 9e6, 20.0]),
+        camera=np.array([""] * 4),
+        clip=clip,
+        dino=clip,
+        siglip=nothing,
+        technical=nothing,
+        technical_columns=(),
+        curated=np.zeros(4, dtype=bool),
+    )
+
+
+def test_a_look_alike_across_tiers_leaves_both_photos_out() -> None:
+    tiers = {"Mill": "validation", "Depot": "dev"}
+    found = splits.look_alikes(four_photos(), {"a", "c"}, tiers, frozenset())
+    assert found == {"a", "b"}
+    assert (
+        splits.look_alikes(four_photos(), {"a"}, {"Mill": "dev", "Depot": "dev"}, frozenset())
+        == set()
+    )
+    assert splits.look_alikes(four_photos(), {"a"}, tiers, frozenset({"Depot"})) == set()
+    reserved = {"Mill": "reserved", "Depot": "dev"}
+    assert splits.look_alikes(four_photos(), {"a"}, reserved, frozenset()) == {"b"}
+
+
+def test_late_look_alikes_are_written_once_beside_the_frozen_files(tmp_path: Path) -> None:
+    manifest = {"places": {"Mill": "validation", "Depot": "dev"}, "excluded_photos": ["a"]}
+    (tmp_path / "places.json").write_text(json.dumps(manifest))
+    (tmp_path / "SHA256SUMS").write_text("sums\n")
+    before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    said = splits.write_late(tmp_path, four_photos(), {"a", "b", "c"}, "2026-12-15")
+    assert said == {"file": "look-alikes-2026-12-15.json", "photos": {"dev": 1, "validation": 1}}
+    (late,) = splits.late_files(tmp_path)
+    assert splits.photos_in(late) == ["b", "c"]
+    assert {f.name: f.read_bytes() for f in tmp_path.iterdir() if f != late} == before
+    with pytest.raises(SystemExit, match="already"):
+        splits.write_late(tmp_path, four_photos(), {"d"}, "2026-12-15")
+    assert splits.write_late(tmp_path, four_photos(), {"a", "b"}, "2026-12-16") == {
+        "file": None,
+        "photos": {},
+    }
+    assert splits.late_files(tmp_path) == [late]
+
+
+def test_a_label_file_can_still_join_splits_that_hold_late_look_alikes(tmp_path: Path) -> None:
+    for folder in ("frozen", "drawn"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "places.json").write_text("{}")
+    (tmp_path / "frozen" / "SHA256SUMS").write_text("")
+    (tmp_path / "frozen" / "look-alikes-2026-12-15.json").write_text('{"photos": []}')
+    (tmp_path / "drawn" / "new.json").write_text("{}")
+    assert splits.add_new(tmp_path / "drawn", tmp_path / "frozen") == ["new.json"]

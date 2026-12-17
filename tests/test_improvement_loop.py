@@ -298,8 +298,75 @@ def test_a_commit_without_a_named_author_is_refused(monkeypatch: pytest.MonkeyPa
         guard.commit_message("Loop: x")
 
 
+def test_a_commit_refused_for_its_message_stages_nothing(
+    overlay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (overlay / "reports").mkdir()
+    (overlay / "reports" / "r.json").write_text("{}\n")
+    (overlay / "code.py").write_text("x = 1\n")
+    monkeypatch.delenv(guard.COAUTHOR)
+    for path, private in (("reports/r.json", True), ("code.py", False)):
+        with pytest.raises(guard.Refused, match=guard.COAUTHOR):
+            loop.commit_in([path], "Loop: x", private=private)
+    assert loop.staged() == []
+
+
+def test_what_is_staged_in_either_repository_is_found(overlay: Path) -> None:
+    (overlay / "reports").mkdir()
+    (overlay / "reports" / "r.json").write_text("{}\n")
+    (overlay / "code.py").write_text("x = 1\n")
+    assert loop.staged() == []
+    guard.private_git("add", "--force", "reports/r.json")
+    assert loop.staged() == ["reports/r.json"]
+    guard.git("add", "code.py")
+    assert loop.staged() == ["code.py", "reports/r.json"]
+
+
+@pytest.mark.parametrize("fault", ["no author", "staged"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("null", "story-yours"),
+        ("look", "story-yours", "--attempt", "sy-1", "--config", "x.toml"),
+        ("locked", "story-yours", "--config", "x.toml"),
+        ("margins", "story-yours"),
+        ("carry", "story-yours", "--reason", "r"),
+    ],
+    ids=lambda given: given[0],
+)
+def test_a_run_that_could_not_be_committed_is_refused_before_it_starts(
+    books: Path, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...], fault: str
+) -> None:
+    def started(*_: object, **__: object) -> None:
+        raise AssertionError("it went on")
+
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(ledger, "verify_splits", started)
+    monkeypatch.setattr(margins, "reference", started)
+    monkeypatch.setattr(loop, "refuse_open", lambda *_: None)
+    monkeypatch.setattr(loop, "staged", lambda: ["r.json"] if fault == "staged" else [])
+    if fault == "staged":
+        monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    else:
+        monkeypatch.delenv(guard.COAUTHOR, raising=False)
+    with pytest.raises(guard.Refused, match=r"r\.json" if fault == "staged" else guard.COAUTHOR):
+        ran(*command)
+
+
+def test_a_commit_that_one_repository_would_refuse_is_refused_before_the_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = "claude/improvement-loop/tools/summarize.py"
+    refusing_commit_setup(tmp_path, monkeypatch, code)
+    monkeypatch.setattr(loop, "staged", lambda: ["r.json"])
+    with pytest.raises(guard.Refused, match=r"already staged.*r\.json"):
+        loop.commit([code], "Loop: x")
+
+
 def refusing_commit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     (tmp_path / "owner-entries.json").write_text("[]")
+    monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    monkeypatch.setattr(loop, "staged", list)
     monkeypatch.setattr(loop, "STATE", tmp_path)
     monkeypatch.setattr(guard, "require_branch", lambda: None)
     monkeypatch.setattr(loop, "git", lambda *a, **k: "")
@@ -1474,6 +1541,8 @@ def test_a_measure_change_is_not_committed_while_an_attempt_is_open(
     (tmp_path / "owner-entries.json").write_text("[]")
     monkeypatch.setattr(loop, "STATE", tmp_path)
     monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    monkeypatch.setattr(loop, "staged", list)
     monkeypatch.setattr(loop, "git", lambda *a, **k: "")
     monkeypatch.setattr(guard, "owner_entries", set)
     monkeypatch.setattr(
@@ -1994,6 +2063,8 @@ def test_a_look_asks_for_the_owners_answer_before_validation_opens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    monkeypatch.setattr(loop, "staged", list)
     monkeypatch.setattr(ledger, "verify_splits", list)
     monkeypatch.setattr(loop, "uncommitted", list)
     monkeypatch.setattr(ledger, "may_look", lambda *a, **k: 1)
@@ -2014,6 +2085,8 @@ def test_nulls_and_the_locked_test_ask_for_no_answer(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    monkeypatch.setattr(loop, "staged", list)
     monkeypatch.setattr(ledger, "verify_splits", list)
     monkeypatch.setattr(loop, "uncommitted", list)
     monkeypatch.setattr(ledger, "may_look", lambda *a, **k: 1)
@@ -2041,6 +2114,8 @@ def running(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str]
         files = (f for f in desk.root.rglob("*") if f.is_file())
         return {f.relative_to(desk.root).as_posix() for f in files}
 
+    monkeypatch.setenv(guard.COAUTHOR, "Claude Test <noreply@anthropic.com>")
+    monkeypatch.setattr(loop, "staged", list)
     monkeypatch.setattr(loop, "REPO", desk.root)
     monkeypatch.setattr(loop, "commit", committed)
     monkeypatch.setattr(loop, "changed_files", changed)

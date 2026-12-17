@@ -123,6 +123,25 @@ def refuse_uncommitted(why: str) -> None:
         raise Refused(f"commit first: {why}, and these differ from it: {changed}")
 
 
+def staged() -> list[str]:
+    names = git("diff", "--cached", "--name-only").split("\n")
+    if guard.has_private():
+        names += guard.private_git("diff", "--cached", "--name-only").split("\n")
+    return [name for name in names if name]
+
+
+def refuse_uncommittable() -> None:
+    """Refuses what `commit` would refuse whatever files it was given."""
+    guard.require_branch()
+    guard.commit_message("Loop: a check")
+    waiting = staged()
+    if waiting:
+        raise Refused(
+            f"already staged: {waiting}; the loop stages only its own files. "
+            "Unstage them (`git restore --staged`, in the repository that holds them) first"
+        )
+
+
 def trees() -> dict[str, str]:
     return {folder: git("rev-parse", f"HEAD:{folder.rstrip('/')}").strip() for folder in WATCHED}
 
@@ -377,7 +396,7 @@ def look(
     nulls: str = "",
     seeds: int = verdict.MIN_NULLS,
 ) -> Path:
-    guard.require_branch()
+    refuse_uncommittable()
     bad = ledger.verify_splits()
     if bad:
         raise Refused(f"the frozen splits changed ({bad}); no look until they are restored")
@@ -705,7 +724,7 @@ def on_both_tiers(
 
 def cmd_carry(args: argparse.Namespace) -> int:
     """Takes a track's fixed margins over a change of measures."""
-    guard.require_branch()
+    refuse_uncommittable()
     track = args.track
     refuse_open(track, "the fixed margins")
     bad = ledger.verify_splits()
@@ -735,7 +754,7 @@ def cmd_carry(args: argparse.Namespace) -> int:
 
 def cmd_margins(args: argparse.Namespace) -> int:
     """Measures a track's fixed margins, once."""
-    guard.require_branch()
+    refuse_uncommittable()
     track = args.track
     reference = margins.reference(track)
     refuse_open(track, "the fixed margins")
@@ -911,11 +930,9 @@ def messages(message: str, note: str) -> tuple[str, str]:
 def commit(
     paths: list[str], message: str, *, push_after: bool = True, private_note: str = ""
 ) -> str:
-    guard.require_branch()
+    refuse_uncommittable()
     if not (STATE / "owner-entries.json").exists():
         raise Refused("record the owner's entries first: `loop baseline` on a clean start")
-    if git("diff", "--cached", "--name-only").strip():
-        raise Refused("something is already staged; the loop stages only its own files")
     named = guard.check_commit_paths(paths, guard.owner_entries())
     shut = sealed()
     refuse_sealed(named.paths, shut)
@@ -966,6 +983,7 @@ def commit(
 def commit_in(paths: list[str], message: str, *, private: bool) -> str:
     run = guard.private_git if private else git
     prefix = guard.private_args() if private else []
+    text = guard.commit_message(message)
     if run("diff", "--cached", "--name-only").strip():
         raise Refused("something is already staged; the loop stages only its own files")
     run("add", *(["--force"] if private else []), "--", *paths)
@@ -978,7 +996,7 @@ def commit_in(paths: list[str], message: str, *, private: bool) -> str:
     done = subprocess.run(
         ["git", *prefix, "commit", "-F", "-"],
         cwd=REPO,
-        input=guard.commit_message(message),
+        input=text,
         text=True,
         capture_output=True,
         check=False,

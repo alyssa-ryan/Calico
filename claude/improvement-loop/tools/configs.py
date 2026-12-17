@@ -75,23 +75,23 @@ def changed_options(task: str, options: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in options.items() if value != known[name]}
 
 
-def resolved(
+def changed_settings(
     defaults: Mapping[str, Any], given: Mapping[str, Any], what: str, name: str
 ) -> dict[str, Any]:
     unknown = sorted(set(given) - set(defaults))
     if unknown:
         raise Refused(f"{name}: [{what}] has settings the harness does not read: {unknown}")
     numbers = {k: float(v) if isinstance(v, int) else v for k, v in given.items()}
-    return {**defaults, **numbers}
+    return {k: v for k, v in numbers.items() if v != defaults[k]}
 
 
 def taste(raw: Mapping[str, Any], name: str) -> dict[str, Any]:
-    """The taste settings that have an effect, and the defaults in place of the rest."""
-    found = resolved(TASTE, raw.get("taste", {}), "taste", name)
+    """The taste settings that have an effect and are not at their default."""
+    found = changed_settings(TASTE, raw.get("taste", {}), "taste", name)
     if raw["template"] != "yours":
-        return dict(TASTE)
-    if found["keep"] == TASTE["keep"]:
-        found |= {key: TASTE[key] for key in ("keep_by", "keep_seed")}
+        return {}
+    if "keep" not in found:
+        return {k: v for k, v in found.items() if k not in ("keep_by", "keep_seed")}
     return found
 
 
@@ -105,7 +105,7 @@ def canonical(raw: Mapping[str, Any]) -> dict[str, Any]:
         "template": raw["template"],
         "options": changed_options(raw["task"], options),
         "taste": taste(raw, name),
-        "models": resolved(MODELS, raw.get("models", {}), "models", name),
+        "models": changed_settings(MODELS, raw.get("models", {}), "models", name),
         **({"null": null} if null else {}),
     }
 

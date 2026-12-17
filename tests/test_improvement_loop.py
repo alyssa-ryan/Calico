@@ -2559,6 +2559,25 @@ def test_a_tracks_config_holds_nothing_its_hash_does_not(
         configs.options_sha256(path)
 
 
+def test_a_new_setting_moves_no_hash_and_a_value_other_than_its_default_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = {"track": TRACK, "task": "best", "template": "yours"}
+    before = configs.sha256_of(raw)
+    monkeypatch.setitem(configs.TASTE, "pairs", 0.0)
+    monkeypatch.setitem(configs.MODELS, "head", "")
+    assert configs.sha256_of(raw) == before
+    assert configs.sha256_of({**raw, "taste": {"pairs": 0}}) == before
+    assert configs.sha256_of({**raw, "taste": {"pairs": 1}}) != before
+    assert configs.sha256_of({**raw, "models": {"head": "x"}}) != before
+
+
+def test_a_settings_default_is_never_rewritten() -> None:
+    taste = {"l2": 1000.0, "keep": 1.0, "keep_by": "photo", "keep_seed": 0.0}
+    assert {**taste, "embedder": "", "offset": None}.items() <= configs.TASTE.items()
+    assert {"aesthetic": None, "share": 1.0}.items() <= configs.MODELS.items()
+
+
 def test_a_null_does_not_have_the_hash_of_what_it_jitters() -> None:
     raw = {"track": TRACK, "task": "best", "template": "yours", "null": {}}
     jittered = {**raw, "null": {"sigma": 0.5, "seed": 1}}

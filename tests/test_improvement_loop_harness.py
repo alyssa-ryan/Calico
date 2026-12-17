@@ -30,6 +30,7 @@ sys.path.insert(0, str(TOOLS))
 import catalogue  # noqa: E402
 import configs  # noqa: E402
 import disagreement  # noqa: E402
+import guard  # noqa: E402
 import harness  # noqa: E402
 import lookalike_coverage  # noqa: E402
 import splits  # noqa: E402
@@ -504,6 +505,93 @@ def test_the_photos_to_rate_are_the_unrated_ones_only_one_list_shows() -> None:
 def fitted_on(world: harness.World, taste: dict[str, Any]) -> Any:
     asked = dataclasses.replace(YOURS, taste={"l2": 1000.0, **taste})
     return harness.Fits(world, asked, "validation", {}).without({-1})
+
+
+CANDIDATES = (
+    "standardised",
+    "as_offset",
+    "taste_vectors",
+    "laion_scores",
+    "with_laion",
+    "kept_share",
+    "candidate_taste",
+    "candidate_models",
+)
+
+
+def test_a_champion_and_its_nulls_run_none_of_the_candidates_code(
+    world: harness.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def ran(*_: object, **__: object) -> Any:
+        raise AssertionError("a candidate's code ran")
+
+    for name in CANDIDATES:
+        monkeypatch.setattr(harness, name, ran)
+    monkeypatch.setattr(world.eng, "models", WithGeneralAesthetic(world.eng.models))
+    for champion in (YOURS, GENERAL):
+        nulls = harness.null_configs(champion, [0.3], 1)
+        harness.evaluate(world, TRACK, [champion, *nulls], "validation")
+    other = dataclasses.replace(YOURS, name="other", taste={"l2": 0.01, "embedder": "dinov2"})
+    with pytest.raises(AssertionError, match="candidate's code"):
+        harness.evaluate(world, TRACK, [YOURS, other], "validation")
+
+
+@pytest.mark.parametrize(
+    ("over", "plain"),
+    [
+        ({"taste": {}}, True),
+        ({"taste": {"l2": 3.0}, "options": {"diversity": 0.9}}, True),
+        ({"null": {"sigma": 0.5, "seed": 1}}, True),
+        ({"taste": {"l2": 3.0, "keep": 0.5}}, False),
+        ({"taste": {"pairs": 1.0}}, False),
+        ({"models": {"aesthetic": "laion"}}, False),
+    ],
+)
+def test_a_config_is_plain_until_it_has_a_setting_of_its_own(
+    over: dict[str, Any], plain: bool
+) -> None:
+    assert harness.is_plain(dataclasses.replace(YOURS, **over)) is plain
+
+
+@pytest.mark.parametrize("track", guard.TRACKS)
+def test_every_champion_runs_on_locked_code_alone(track: str) -> None:
+    assert harness.is_plain(harness.load_config(harness.TRACKS / track / "champion.toml"))
+
+
+def test_a_candidate_is_told_which_tiers_its_yours_may_learn_from(
+    world: harness.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told = []
+
+    def learn(_: Any, config: harness.Config, rows: Any, learns_from: tuple[str, ...]) -> str:
+        told.append((config.name, learns_from, {r["place"] for r in rows}))
+        return "a taste"
+
+    monkeypatch.setattr(harness, "candidate_taste", learn)
+    asked = dataclasses.replace(YOURS, name="pairs", taste={"l2": 0.01, "pairs": 1.0})
+    folds = harness.fold_map("validation", ["Harbor", "Mill", "Quarry"], GRID.folds)
+    fits = harness.Fits(world, asked, "validation", folds)
+    assert fits.without({folds["Mill"]}) == "a taste"
+    assert told == [("pairs", ("dev",), {"Depot", "Harbor", "Quarry"})]
+
+
+def test_a_candidate_may_bring_its_own_view_and_models(
+    world: harness.World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def brought(runner: Any, kept: Any, view: Any, taste: Any, trace: Any) -> Any:
+        return "general", view, WithGeneralAesthetic(runner.world.eng.models)
+
+    monkeypatch.setattr(harness, "candidate_models", brought)
+    asked = dataclasses.replace(GENERAL, models={"aesthetic": "head"})
+    rows = world.by_place["Mill"]
+    found = harness.Runner(world, asked).context(rows, 5, None).models.get("aesthetic")
+    assert isinstance(found, AlongLastAxis)
+    jittered = dataclasses.replace(asked, null={"sigma": 0.5, "seed": 1})
+    moved = harness.Runner(world, jittered).context(rows, 5, None).models.get("aesthetic")
+    assert isinstance(moved, harness.Jittered)
+    wrong = dataclasses.replace(asked, template="yours")
+    with pytest.raises(SystemExit, match="asked for yours, ran general"):
+        harness.Runner(world, wrong).context(rows, 5, None)
 
 
 def test_yours_can_learn_from_a_share_of_its_photos(world: harness.World) -> None:

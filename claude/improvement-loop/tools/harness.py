@@ -85,6 +85,10 @@ def load_config(path: Path) -> Config:
     )
 
 
+def is_plain(config: Config) -> bool:
+    return not config.models and set(config.taste) <= {"l2"}
+
+
 def null_configs(champion: Config, sigmas: list[float], seeds: int) -> list[Config]:
     return [
         dataclasses.replace(
@@ -460,10 +464,11 @@ class Fits:
         self.config = config
         self.folds = folds
         self.locked = tier == "locked"
+        self.learns_from = TRAINS_WITH[tier]
         self.base: list[dict[str, Any]] = []
         self.own: list[dict[str, Any]] = []
         if config.template == "yours":
-            for other in TRAINS_WITH[tier]:
+            for other in self.learns_from:
                 self.base += world.labels.ratings(other)
             if not self.locked:
                 self.own = world.labels.ratings(tier)
@@ -478,7 +483,7 @@ class Fits:
         mark = frozenset(folds)
         if mark not in self._made:
             train = self.base + [r for r in self.own if self.fold(r["place"]) not in mark]
-            self._made[mark] = taste_for(self.world, self.config, train)
+            self._made[mark] = taste_for(self, train)
         return self._made[mark]
 
 
@@ -528,28 +533,47 @@ def kept_share(config: Config, rows: list[dict[str, Any]]) -> list[dict[str, Any
     return [rows[i] for i in picked]
 
 
-def taste_for(world: World, config: Config, ratings: list[dict[str, Any]]) -> Any:
-    cat = world.cat
-    vectors, extractor = taste_vectors(world, str(config.taste.get("embedder", "")))
-    rows = kept_share(config, [r for r in ratings if r["key"] in cat.row])
-    at = [cat.row[r["key"]] for r in rows]
-    x = vectors[at]
-    y = np.array([int(r["liked"]) for r in rows])
-    offset = config.taste.get("offset")
-    general = None
-    if offset is not None:
-        if offset != "laion":
-            raise SystemExit(f"{config.name}: [taste] offset = {offset!r}; only 'laion' is carried")
-        general = as_offset(laion_scores(world, config, "[taste] offset")[at])
+def fitted(
+    world: World,
+    config: Config,
+    rows: list[dict[str, Any]],
+    vectors: np.ndarray,
+    extractor: str,
+    general: np.ndarray | None = None,
+) -> Any:
     weights = fit_taste(
-        x,
-        y,
+        vectors[[world.cat.row[r["key"]] for r in rows]],
+        np.array([int(r["liked"]) for r in rows]),
         feature=world.eng.taste_feature(extractor),
         extractor=extractor,
         l2=float(config.taste.get("l2", 1000.0)),
         general=general,
     )
     return dataclasses.replace(weights, places=tuple(sorted({r["place"] for r in rows})))
+
+
+def taste_for(fits: Fits, ratings: list[dict[str, Any]]) -> Any:
+    rows = [r for r in ratings if r["key"] in fits.world.cat.row]
+    if is_plain(fits.config):
+        return fitted(fits.world, fits.config, rows, fits.world.cat.clip, "")
+    return candidate_taste(fits.world, fits.config, rows, fits.learns_from)
+
+
+def candidate_taste(
+    world: World, config: Config, rows: list[dict[str, Any]], learns_from: tuple[str, ...]
+) -> Any:
+    """A Yours with settings of its own. ``rows`` are the ratings its fold may see and
+    ``learns_from`` the tiers anything else should come from: nothing checks either."""
+    vectors, extractor = taste_vectors(world, str(config.taste.get("embedder", "")))
+    rows = kept_share(config, rows)
+    offset = config.taste.get("offset")
+    general = None
+    if offset is not None:
+        if offset != "laion":
+            raise SystemExit(f"{config.name}: [taste] offset = {offset!r}; only 'laion' is carried")
+        at = [world.cat.row[r["key"]] for r in rows]
+        general = as_offset(laion_scores(world, config, "[taste] offset")[at])
+    return fitted(world, config, rows, vectors, extractor, general)
 
 
 def window(rows: np.ndarray, size: int, labelled: np.ndarray, least: int) -> np.ndarray | None:
@@ -625,6 +649,37 @@ def burst_mates(world: World, is_kept: np.ndarray, seconds: float, similarity: f
     return mates
 
 
+def with_laion(
+    world: World, config: Config, kept: list[Any], view: FeatureView, what: str
+) -> FeatureView:
+    scores = laion_scores(world, config, what)
+    rows = [world.cat.row[p.content_key] for p in kept]
+    return FeatureView(view.embeddings, {**view.features, LAION: scores[rows]}, view.columns)
+
+
+def candidate_models(
+    runner: Runner, kept: list[Any], view: FeatureView, taste: Any, trace: Trace
+) -> tuple[str, FeatureView, Any]:
+    """The template a config with settings of its own runs with, its view and its models."""
+    world, config = runner.world, runner.config
+    offset = taste is not None and bool(taste.general_coef)
+    asked = dataclasses.replace(taste, general_coef=0.0) if offset else taste
+    which, models = world.eng.template(config.template, trace, taste=asked)
+    if offset:
+        view = with_laion(world, config, kept, view, "[taste] offset")
+        models = WithTaste(world.eng.models, OffsetTaste(taste))
+    if config.models:
+        aesthetic = config.models.get("aesthetic")
+        if aesthetic != "laion":
+            raise SystemExit(
+                f"{config.name}: [models] aesthetic = {aesthetic!r}; only 'laion' is carried"
+            )
+        if LAION not in view.features:
+            view = with_laion(world, config, kept, view, "[models] aesthetic")
+        models = WithAesthetic(models, float(config.models.get("share", 1.0)))
+    return which, view, models
+
+
 class Runner:
     def __init__(self, world: World, config: Config) -> None:
         self.world = world
@@ -632,33 +687,16 @@ class Runner:
         self.task = world.eng.task(config.task)
         self.options = self.task.parse_options(dict(config.options))
 
-    def with_laion(self, kept: list[Any], view: FeatureView, what: str) -> FeatureView:
-        scores = laion_scores(self.world, self.config, what)
-        rows = [self.world.cat.row[p.content_key] for p in kept]
-        return FeatureView(view.embeddings, {**view.features, LAION: scores[rows]}, view.columns)
-
     def context(self, rows: np.ndarray, limit: int, taste: Any) -> TaskContext:
         eng = self.world.eng
         trace = Trace()
         kept, view = self.world.features(rows)
-        offset = taste is not None and bool(taste.general_coef)
-        asked = dataclasses.replace(taste, general_coef=0.0) if offset else taste
-        which, models = eng.template(self.config.template, trace, taste=asked)
+        if is_plain(self.config):
+            which, models = eng.template(self.config.template, trace, taste=taste)
+        else:
+            which, view, models = candidate_models(self, kept, view, taste, trace)
         if which != self.config.template:
             raise SystemExit(f"{self.config.name}: asked for {self.config.template}, ran {which}")
-        if offset:
-            view = self.with_laion(kept, view, "[taste] offset")
-            models = WithTaste(eng.models, OffsetTaste(taste))
-        if self.config.models:
-            aesthetic = self.config.models.get("aesthetic")
-            if aesthetic != "laion":
-                raise SystemExit(
-                    f"{self.config.name}: [models] aesthetic = {aesthetic!r}; "
-                    "only 'laion' is carried"
-                )
-            if LAION not in view.features:
-                view = self.with_laion(kept, view, "[models] aesthetic")
-            models = WithAesthetic(models, float(self.config.models.get("share", 1.0)))
         if self.config.null:
             models = Nulled(models, float(self.config.null["sigma"]), int(self.config.null["seed"]))
         return TaskContext(

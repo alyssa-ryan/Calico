@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import hashlib
 import json
@@ -867,6 +868,7 @@ def measured(difference: float, low: float, high: float, se: float = 0.0) -> dic
         "interval_99": [low, high],
         "se": se,
         "units": 5,
+        "champion": 1.0,
     }
 
 
@@ -1148,22 +1150,19 @@ def test_a_fall_at_one_place_is_caught_where_the_nulls_cap_the_noise() -> None:
 
 
 @pytest.mark.parametrize("n", [3, 5, 10, 15])
-def test_finished_stories_may_collapse_at_one_place_and_not_at_two(n: int) -> None:
-    """Collapses raise the error as fast as the fall, so the noise is held to 1.5 places."""
-
-    def fell(places: int) -> Any:
-        moves = [-1.0] * places + [0.0] * (n - places)
+@pytest.mark.parametrize("beaten", [0.5, 0.73, 1.0])
+def test_finished_stories_may_collapse_at_one_place_and_not_at_two(n: int, beaten: float) -> None:
+    def fell(places: int, by: float = beaten) -> Any:
+        moves = [-by] * places + [0.0] * (n - places)
         mean = sum(moves) / n
         se = (sum((m - mean) ** 2 for m in moves) / (n * (n - 1))) ** 0.5
-        paired = story(STILL, LESS, finished_beats_swaps={**measured(mean, -1, 1, se), "units": n})
+        held = {**measured(mean, -1, 1, se), "units": n, "champion": beaten}
+        paired = story(STILL, LESS, finished_beats_swaps=held)
         return yours(paired, allowances={"siglip": 0.0, "finished_beats_swaps": 0.0})
 
     assert fell(0)["decision"] == fell(1)["decision"] == "pass"
     assert fell(2)["decision"] == fell(3)["decision"] == "fail"
-    steady = measured(-0.1 / n, -1, 1, se=0.06 / n)
-    quiet = story(STILL, LESS, finished_beats_swaps={**steady, "units": n})
-    none_left = {"siglip": 0.0, "finished_beats_swaps": 0.0}
-    assert yours(quiet, allowances=none_left)["decision"] == "pass"
+    assert fell(n, by=0.1 * beaten)["decision"] == "fail"
 
 
 def test_a_bar_of_nothing_lets_a_rounding_error_pass() -> None:
@@ -1297,7 +1296,6 @@ def test_ready_names_each_thing_missing_and_the_command_that_mends_it() -> None:
 
 
 def test_the_band_a_look_may_land_in_is_read_from_the_nulls_on_both_tiers() -> None:
-    """The same directions run on both tiers, so each size gives one ratio of overlaps."""
     dev, validation = whole_ladder(TRACK), whole_ladder(TRACK)
     for there, here, ratio in zip(validation, dev, (1.0, 0.95, 0.9, 0.9, 0.85, 0.8), strict=True):
         there["overlap"] = here["overlap"] * ratio
@@ -1312,8 +1310,11 @@ def test_the_band_a_look_may_land_in_is_read_from_the_nulls_on_both_tiers() -> N
 
     assert problems(0.6) == ""
     assert problems(0.92) == ""
-    assert "fall outside it" in problems(0.93)
-    assert "fall outside it" in problems(0.2)
+    for outside in (0.93, 0.2):
+        assert "fall outside it" in problems(outside)
+        assert "`loop record`" in problems(outside)
+    dev = []
+    assert f"run `loop null {TRACK} --tier dev`" in problems(0.6)
 
 
 def test_a_record_names_the_dev_reports_its_quick_result_rests_on() -> None:
@@ -1400,6 +1401,55 @@ def test_a_measure_the_lock_names_cannot_quietly_disappear() -> None:
         lock.digest(gone.__getitem__)
 
 
+def test_the_measures_digest_moves_with_a_constant_a_measure_reads() -> None:
+    files = {
+        name: (guard.LOOP / name).read_text() for name in (*lock.MEASURE_FILES, *lock.MEASURES_IN)
+    }
+    same = lock.digest(files.__getitem__)
+    for file, line in (
+        (lock.HARNESS, "REPEAT_VIEW = 0.871"),
+        (lock.HARNESS, "NEAR_DUP = 0.95"),
+        (lock.HARNESS, "SEED = 20261113"),
+        (lock.HARNESS, 'TRAINS_WITH = {"dev": ("validation",)'),
+        (lock.SPLITS, 'LATE = "look-alikes-'),
+        (lock.CATALOGUE, "captured=captured,"),
+    ):
+        assert files[file].count(line) == 1
+        moved = {**files, file: files[file].replace(line, line.replace("=", "= 0 or ", 1))}
+        assert lock.digest(moved.__getitem__) != same, line
+
+
+OPTIONS_IN_HARNESS = {
+    "TIERS",
+    "REPORTS",
+    "TRACKS",
+    "PLACE_WORDS",
+    "LAION",
+    "Config",
+    "load_config",
+    "progress",
+    "standardised",
+    "Blended",
+    "as_offset",
+    "OffsetTaste",
+    "WithAesthetic",
+    "taste_vectors",
+    "laion_scores",
+    "with_laion",
+    "kept_share",
+    "candidate_taste",
+    "candidate_models",
+    "main",
+}
+
+
+def test_every_part_of_the_harness_is_a_measure_or_is_named_as_not_one() -> None:
+    body = ast.parse((guard.LOOP / lock.HARNESS).read_text()).body
+    found = {name for node in body for name in lock.names_of(node)}
+    assert found == OPTIONS_IN_HARNESS | set(lock.MEASURES_IN_HARNESS)
+    assert not OPTIONS_IN_HARNESS & set(lock.MEASURES_IN_HARNESS)
+
+
 def test_measures_change_only_while_no_attempt_is_open() -> None:
     lock.refuse_change("a", "a", ["strongest-general-007"])
     lock.refuse_change("a", "b", [])
@@ -1442,12 +1492,33 @@ def test_a_measure_change_is_not_committed_while_an_attempt_is_open(
         loop.commit(["claude/improvement-loop/tools/summarize.py"], "m")
 
 
+def test_a_measure_and_its_place_in_the_lock_are_committed_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "claude/improvement-loop/tools/harness.py"
+    refusing_commit_setup(tmp_path, monkeypatch, path)
+
+    def lacks(_: str) -> str:
+        raise guard.Refused("tools/harness.py no longer defines ['new']")
+
+    monkeypatch.setattr(lock, "at", lacks)
+    with pytest.raises(AssertionError, match="the checks ran"):
+        loop.commit([path], "Loop: a measure")
+    monkeypatch.setattr(ledger, "open_attempts", lambda track: [f"{track}-009"])
+    with pytest.raises(guard.Refused, match="no longer defines"):
+        loop.commit([path], "Loop: a measure")
+    monkeypatch.setattr(ledger, "open_attempts", lambda _: [])
+    monkeypatch.setattr(lock, "with_files", lambda *_: lacks(""))
+    with pytest.raises(guard.Refused, match="no longer defines"):
+        loop.commit([path], "Loop: a measure")
+
+
 def test_a_null_ladder_is_stamped_with_the_measures_it_was_made_with(
     books: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(loop, "look", lambda *a, **k: books / "r.json.gz")
     monkeypatch.setattr(summarize, "read_report", lambda _: {})
-    monkeypatch.setattr(summarize, "ladder", lambda _: [{"sigma": 0.1}])
+    monkeypatch.setattr(summarize, "ladder", lambda _: whole_ladder(TRACK))
     monkeypatch.setattr(lock, "now", lambda: "m1")
     monkeypatch.setattr(loop, "commit", lambda *a, **k: "h")
     monkeypatch.setattr(loop, "rel", str)
@@ -1457,6 +1528,29 @@ def test_a_null_ladder_is_stamped_with_the_measures_it_was_made_with(
     loop.cmd_null(args)
     assert ledger.ladder_measures(TRACK, "dev") == "m1"
     assert ledger.ladder_champion(TRACK, "dev") == configs.champion_sha256(TRACK)
+
+
+def test_a_null_run_says_what_its_ladder_lacks(
+    books: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def said(track: str, rungs: list[dict[str, Any]]) -> str:
+        monkeypatch.setattr(summarize, "ladder", lambda _: rungs)
+        assert ran("null", track) == 0
+        printed = capsys.readouterr()
+        return printed.out + printed.err
+
+    monkeypatch.setattr(loop, "look", lambda *a, **k: books / "r.json.gz")
+    monkeypatch.setattr(summarize, "read_report", lambda _: {})
+    monkeypatch.setattr(loop, "commit", lambda *a, **k: "h")
+    monkeypatch.setattr(loop, "rel", str)
+    assert "no verdict" not in said(TRACK, whole_ladder(TRACK))
+    assert "no verdict" not in said("story-yours", whole_ladder("story-yours"))
+    short = whole_ladder(TRACK)
+    del short[0]["se"]["auc_within"]
+    assert "auc_within" in said(TRACK, short).split("no verdict")[1]
+    few = whole_ladder("story-yours")
+    few[0]["units"]["finished_beats_swaps"] = 2
+    assert "fewer than 3 places" in said("story-yours", few).split("no verdict")[1]
 
 
 REVIEWED = "Reviewer: plan-critic-stats\n\n1. A finding.\n\nVerdict: PROCEED WITH CHANGES — fix 1\n"
@@ -2456,6 +2550,19 @@ def test_a_rungs_spread_is_never_below_the_nulls_own_jackknife_error() -> None:
     assert rung["se"]["precision"] == pytest.approx(one["se"])
 
 
+def test_a_rung_leaves_out_what_one_of_its_nulls_cannot_show(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    whole = {"precision": measured(0.1, 0.0, 0.2, se=0.01), "overlap": 0.9, "seconds": {}}
+    cell = {"precision:50@12": measured(0.1, 0.0, 0.2, se=0.01)}
+    shown = {"n1": {**whole, **cell}, "n2": whole, "n3": {**whole, **cell}}
+    for names in (("n1", "n2", "n3"), ("n2", "n1", "n3")):
+        monkeypatch.setattr(summarize, "paired", lambda _report, _champion, name: shown[name])
+        (rung,) = summarize.ladder(null_report(dict.fromkeys(names, 0.0)))
+        assert rung["nulls"] == 3
+        assert set(rung["sd"]) == set(rung["units"]) == {"precision"}
+
+
 def dev_report() -> dict[str, Any]:
     places = {p: [f"{p}{i}" for i in range(12)] for p in "abcd"}
     photos = {
@@ -3046,7 +3153,6 @@ def test_the_margins_match_the_ledgers_newest_mark(sealed_store: dict[str, str |
 def test_the_margins_judge_only_by_the_measures_they_were_made_with(
     sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The ladders are re-run after a measure changes. The margins are measured once."""
     row = write_margins(sealed_store)
     assert row["measures"] == lock.now()
     margins.lower("story-yours", "story-yours-009", reading(-0.001, 0.0), reading(0.0))

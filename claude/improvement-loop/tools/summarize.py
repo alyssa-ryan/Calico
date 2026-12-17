@@ -498,7 +498,7 @@ def ladder(report: dict[str, Any]) -> list[dict[str, Any]]:
     for sigma, runs in sorted(rungs.items()):
         rung: dict[str, Any] = {"sd": {}, "sd_centred": {}, "se": {}, "units": {}}
         for key in runs[0]:
-            if key in ("seconds", "overlap"):
+            if key in ("seconds", "overlap") or any(key not in r for r in runs):
                 continue
             moved = [r[key]["difference"] for r in runs if r[key].get("difference") is not None]
             errors = [r[key]["se"] for r in runs if "se" in r[key]]

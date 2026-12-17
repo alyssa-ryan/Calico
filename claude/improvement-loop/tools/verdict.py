@@ -253,7 +253,8 @@ def fixed_check(
         x = MARGIN_SDS * found.value
         detail |= {"x": x, **read_from(found)}
     else:
-        x = PLACES_LOST / int(bars.paired[guard.measure]["units"])
+        measure = bars.paired[guard.measure]
+        x = PLACES_LOST * float(measure["champion"]) / int(measure["units"])
         detail |= {"x": x}
     noise = min(own_noise, x)
     bar = -max(allowance, noise)
@@ -378,7 +379,6 @@ def unreadable(rule: Rule, rungs: list[dict[str, Any]], tier: str) -> list[str]:
 
 
 def band(dev: list[dict[str, Any]], validation: list[dict[str, Any]]) -> tuple[float, float] | None:
-    """What share of a change's overlap on dev validation keeps, from the same nulls on both."""
     there = {float(r["sigma"]): float(r["overlap"]) for r in validation}
     kept = [
         there[float(r["sigma"])] / float(r["overlap"])
@@ -418,13 +418,16 @@ def ready(
             problems.append(f"{tier}: {fixed.measure!r} has no margin: {how_to_fix(track)}")
     share = band(dev or [], ladder) if tier == "validation" else (1.0, 1.0)
     if overlap is not None and share is None:
-        problems.append(f"dev's null ladder shares no rung with validation's: run {null}")
+        problems.append(
+            f"dev's null ladder shares no rung with validation's: run `loop null {track} "
+            "--tier dev`"
+        )
     elif overlap is not None and share is not None:
         low, high = ends(ladder)
         if not (low <= overlap * share[0] and overlap * share[1] <= high):
             problems.append(
                 f"{tier}'s null ladder spans overlaps {low:.3f} to {high:.3f}, not the "
                 f"candidate's {overlap:.3f} on dev times {share[0]:.3f} to {share[1]:.3f}: a look "
-                "could fall outside it"
+                "could fall outside it, so this candidate gets none: close it with `loop record`"
             )
     return problems

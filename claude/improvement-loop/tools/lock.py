@@ -14,8 +14,14 @@ if TYPE_CHECKING:
 MEASURE_FILES = ("tools/summarize.py", "tools/calibrate_repeats.py")
 HARNESS = "tools/harness.py"
 SPLITS = "tools/splits.py"
+CATALOGUE = "tools/catalogue.py"
 MEASURES_IN_HARNESS = (
+    "SEED",
+    "REPEAT_VIEW",
+    "NEAR_DUP",
+    "TRAINS_WITH",
     "Grid",
+    "is_plain",
     "null_configs",
     "Jittered",
     "Nulled",
@@ -31,7 +37,7 @@ MEASURES_IN_HARNESS = (
     "open_world",
     "fold_map",
     "Fits",
-    "kept_share",
+    "fitted",
     "taste_for",
     "window",
     "pack",
@@ -53,17 +59,27 @@ MEASURES_IN_HARNESS = (
 )
 MEASURES_IN = {
     HARNESS: MEASURES_IN_HARNESS,
-    SPLITS: ("tier_of_key", "late_files", "photos_in"),
+    SPLITS: ("LATE", "tier_of_key", "late_files", "photos_in"),
+    CATALOGUE: ("CURATION", "Catalogue", "build", "FIELDS", "load"),
 }
 RULE_FILES = ("tools/verdict.py", "tools/margins.py", "tools/configs.py")
 DATA_FILES = ("places.json", "look-alikes-*.json")
 
 
+def names_of(node: ast.stmt) -> list[str]:
+    if isinstance(node, ast.FunctionDef | ast.ClassDef):
+        return [node.name]
+    if isinstance(node, ast.Assign | ast.AnnAssign):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        return [target.id for target in targets if isinstance(target, ast.Name)]
+    return []
+
+
 def definitions(file: str, text: str, names: tuple[str, ...]) -> list[str]:
     found = {
-        node.name: ast.get_source_segment(text, node) or ""
+        name: ast.get_source_segment(text, node) or ""
         for node in ast.parse(text).body
-        if isinstance(node, ast.FunctionDef | ast.ClassDef)
+        for name in names_of(node)
     }
     missing = [name for name in names if name not in found]
     if missing:
@@ -124,7 +140,7 @@ def with_files(commit: str, chosen: Iterable[str]) -> str:
 def refuse_change(before: str, after: str, open_attempts: list[str]) -> None:
     if before != after and open_attempts:
         raise Refused(
-            f"this changes the measures (the files and harness functions tools/lock.py names) "
+            f"this changes the measures (the files, functions and constants tools/lock.py names) "
             f"while {open_attempts} are open: decide or record them first. A candidate's "
             "option is built and committed before its attempt is registered"
         )

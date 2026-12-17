@@ -450,6 +450,10 @@ def cmd_null(args: argparse.Namespace) -> int:
         f"Loop: {args.track} {args.tier} null ladder ({args.sigmas})",
     )
     say(json.dumps(rungs, indent=1))
+    held = {fixed.measure for fixed in verdict.RULES[args.track].fixed}
+    problems = verdict.ready(args.track, rungs, tier=args.tier, held=held)
+    if problems:
+        say("no verdict can be given by this ladder: " + "; ".join(problems))
     return 0
 
 
@@ -885,7 +889,9 @@ def commit(
     refuse_sealed(chosen, shut)
     plan = guard.check_commit_paths(chosen, guard.owner_entries())
     open_ = [a for track in guard.TRACKS for a in ledger.open_attempts(track)]
-    lock.refuse_change(lock.at("HEAD"), lock.with_files("HEAD", chosen), open_)
+    after = lock.with_files("HEAD", chosen)
+    if open_:
+        lock.refuse_change(lock.at("HEAD"), after, open_)
     lock.refuse_rules_change(chosen, open_)
     lock.refuse_data_change(chosen, open_)
     on_record = configs.OPTION_DEFAULTS.relative_to(REPO).as_posix()

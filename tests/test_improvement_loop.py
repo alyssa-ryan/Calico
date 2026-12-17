@@ -846,7 +846,7 @@ def rung(
     sd: dict[str, float],
     *,
     centred: dict[str, float] | None = None,
-    nulls: int = 8,
+    nulls: int = 16,
     units: int = 5,
 ) -> dict[str, Any]:
     return {
@@ -1145,7 +1145,42 @@ def test_a_fall_at_one_place_is_caught_where_the_nulls_cap_the_noise() -> None:
     """Its own error is as large as the fall, so only the cap can catch it."""
     one = measured(-0.2, -0.6, 0.2, se=0.2)
     assert yours(story(STILL, LESS, siglip=one))["decision"] == "fail"
-    assert yours(story(STILL, LESS, finished_beats_swaps=one))["decision"] == "pass"
+
+
+@pytest.mark.parametrize("n", [3, 5, 10, 15])
+def test_finished_stories_may_collapse_at_one_place_and_not_at_two(n: int) -> None:
+    """Collapses raise the error as fast as the fall, so the noise is held to 1.5 places."""
+
+    def fell(places: int) -> Any:
+        moves = [-1.0] * places + [0.0] * (n - places)
+        mean = sum(moves) / n
+        se = (sum((m - mean) ** 2 for m in moves) / (n * (n - 1))) ** 0.5
+        paired = story(STILL, LESS, finished_beats_swaps={**measured(mean, -1, 1, se), "units": n})
+        return yours(paired, allowances={"siglip": 0.0, "finished_beats_swaps": 0.0})
+
+    assert fell(0)["decision"] == fell(1)["decision"] == "pass"
+    assert fell(2)["decision"] == fell(3)["decision"] == "fail"
+    steady = measured(-0.1 / n, -1, 1, se=0.06 / n)
+    quiet = story(STILL, LESS, finished_beats_swaps={**steady, "units": n})
+    none_left = {"siglip": 0.0, "finished_beats_swaps": 0.0}
+    assert yours(quiet, allowances=none_left)["decision"] == "pass"
+
+
+def test_a_bar_of_nothing_lets_a_rounding_error_pass() -> None:
+    assert yours(story(STILL, LESS, filled=-1e-17))["decision"] == "pass"
+    assert yours(story(STILL, LESS, filled=-1e-6))["decision"] == "fail"
+
+
+def test_a_flag_that_cannot_be_read_is_named() -> None:
+    spreads = {k: v for k, v in STORY_SPREAD.items() if k != "finished_beats_swaps"}
+    over = {"allowances": ALLOWED, "tier": "dev"}
+    whole = decided("story-yours", story(STILL, LESS), STORY_LADDER, **over)
+    assert whole["flags"] == []
+    got = decided("story-yours", story(STILL, LESS), [rung(0.3, 0.5, spreads)], **over)
+    (flag,) = got["flags"]
+    assert flag["measure"] == "finished_beats_swaps"
+    assert "finished_beats_swaps" in flag["unread"]
+    assert got["decision"] == whole["decision"] == "pass"
 
 
 def test_finished_stories_guard_validation_and_only_flag_dev() -> None:
@@ -1193,6 +1228,7 @@ def test_a_registered_line_only_tightens_a_guard() -> None:
         (TRACK, {"precision": "0.1"}, "positive"),
         (TRACK, {"precision": float("nan")}, "positive"),
         (TRACK, {"precision": float("inf")}, "positive"),
+        (TRACK, {"precision": 10**400}, "positive"),
         (TRACK, [], "object"),
         ("story-yours", {"siglip": 0.1}, "fixed"),
     ],
@@ -1230,7 +1266,7 @@ def held(track: str, tier: str) -> set[str]:
 def test_a_whole_ladder_is_ready_and_decides(track: str, tier: str) -> None:
     rungs = whole_ladder(track)
     known = held(track, tier)
-    assert verdict.ready(track, rungs, tier=tier, held=known, overlap=0.6) == []
+    assert verdict.ready(track, rungs, tier=tier, held=known, overlap=0.6, dev=rungs) == []
     names = {n for r in rungs for n in r["sd"]}
     paired = {**dict.fromkeys(names, HELD), "seconds": SECONDS, "overlap": 0.5}
     verdict.decide(track, paired, rungs, tier=tier, allowances=dict.fromkeys(known, 0.0))
@@ -1245,19 +1281,39 @@ def test_ready_names_each_thing_missing_and_the_command_that_mends_it() -> None:
     assert "loop null story-yours`" in missing([])
     assert "--tier dev" in missing([], tier="dev")
     assert "rungs" in missing(whole[:-1])
-    assert "8 nulls" in missing(whole_ladder("story-yours", nulls=2))
+    assert "16 nulls" in missing(whole_ladder("story-yours", nulls=2))
     gone = whole_ladder("story-yours")
     del gone[2]["sd"]["within"]
     assert "'within'" in missing(gone)
     assert "3 places" in missing(whole_ladder("story-yours", units=2))
     assert "loop margins story-yours" in missing(whole, held=set())
-    assert "0.78" in missing(whole, overlap=0.25)
-    assert "0.78" not in missing(whole, overlap=0.6)
+    assert "fall outside it" in missing(whole, overlap=0.201, dev=whole)
+    assert "fall outside it" not in missing(whole, overlap=0.6, dev=whole)
     flat = whole_ladder(TRACK)
     del flat[0]["sd_centred"]["auc_within"]
     assert "about their own mean" in " ".join(
         verdict.ready(TRACK, flat, tier="validation", held=set())
     )
+
+
+def test_the_band_a_look_may_land_in_is_read_from_the_nulls_on_both_tiers() -> None:
+    """The same directions run on both tiers, so each size gives one ratio of overlaps."""
+    dev, validation = whole_ladder(TRACK), whole_ladder(TRACK)
+    for there, here, ratio in zip(validation, dev, (1.0, 0.95, 0.9, 0.9, 0.85, 0.8), strict=True):
+        there["overlap"] = here["overlap"] * ratio
+    assert verdict.band(dev, validation) == pytest.approx((0.77, 1.03))
+    assert verdict.band([], validation) is None
+
+    def problems(overlap: float) -> str:
+        found = verdict.ready(
+            TRACK, validation, tier="validation", held=set(), overlap=overlap, dev=dev
+        )
+        return " ".join(found)
+
+    assert problems(0.6) == ""
+    assert problems(0.92) == ""
+    assert "fall outside it" in problems(0.93)
+    assert "fall outside it" in problems(0.2)
 
 
 def test_a_record_names_the_dev_reports_its_quick_result_rests_on() -> None:
@@ -2320,7 +2376,7 @@ def story_results(**over: Any) -> dict[str, Any]:
         story_set("place", "b", ["b"], 0.2),
         story_set("5000", "group#0", ["a", "b"], 0.6),
     ]
-    finished = {"finished": [1.0, 0.0, 0.5], "finished_places": [["a"], ["a"], ["b"]]}
+    finished = {"finished": [1.0, 1.0, 0.0], "finished_places": [["a"], ["a"], ["b"]]}
     return {"sessions": sessions, "sets": sets, **finished, **over}
 
 
@@ -2341,9 +2397,11 @@ def test_story_verdicts_leave_out_all_of_a_places_sessions_together() -> None:
 
 
 def test_finished_stories_are_counted_by_place() -> None:
+    """A place with two stories weighs what a place with one does."""
     got = story_summary()["finished_beats_swaps"]
     assert (got["units"], got["stories"]) == (2, 3)
     assert got["point"] == pytest.approx(0.5)
+    assert story_summary(finished=[], finished_places=[])["finished_beats_swaps"]["point"] is None
 
 
 def test_a_places_pools_are_left_out_together_and_a_group_pool_by_its_share() -> None:
@@ -2774,6 +2832,25 @@ def test_the_data_behind_the_measures_is_part_of_their_digest(
     assert len(seen) == 6
 
 
+def test_the_data_behind_the_measures_is_not_committed_while_an_attempt_is_open() -> None:
+    frozen = "claude/improvement-loop/splits/"
+    for name in ("places.json", "look-alikes-2027-01-01.json"):
+        lock.refuse_data_change([frozen + name], [])
+        with pytest.raises(guard.Refused, match=f"{name}.*x-001"):
+            lock.refuse_data_change(["README.md", frozen + name], ["x-001"])
+    lock.refuse_data_change([frozen + "SHA256SUMS", frozen + "dev/x.json"], ["x-001"])
+
+
+def test_a_commit_of_the_data_behind_the_measures_waits_for_open_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = (Path(lock.repo_path("splits")) / "look-alikes-2027-01-01.json").as_posix()
+    refusing_commit_setup(tmp_path, monkeypatch, path)
+    monkeypatch.setattr(ledger, "open_attempts", lambda track: [f"{track}-001"])
+    with pytest.raises(guard.Refused, match="look-alikes-2027"):
+        loop.commit([path], "Loop: look-alikes")
+
+
 def test_no_look_alikes_are_written_while_an_attempt_is_open(
     books: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2806,7 +2883,7 @@ def test_a_tracks_rules_are_the_verdict_the_margins_code_and_its_own_margins(
 ) -> None:
     tools = tmp_path / "loop" / "tools"
     tools.mkdir(parents=True)
-    for name in ("verdict.py", "margins.py", "summarize.py"):
+    for name in ("verdict.py", "margins.py", "configs.py", "summarize.py"):
         (tools / name).write_text("a")
     monkeypatch.setattr(lock, "LOOP", tmp_path / "loop")
     strongest_, yours_ = lock.rules_now(TRACK), lock.rules_now("story-yours")
@@ -2815,13 +2892,13 @@ def test_a_tracks_rules_are_the_verdict_the_margins_code_and_its_own_margins(
     assert lock.rules_now("story-yours") != yours_
     (tools / "summarize.py").write_text("b")
     assert lock.rules_now(TRACK) == strongest_
-    for name in ("verdict.py", "margins.py"):
+    for name in ("verdict.py", "margins.py", "configs.py"):
         (tools / name).write_text("b")
         assert lock.rules_now(TRACK) != strongest_
         (tools / name).write_text("a")
 
 
-@pytest.mark.parametrize("name", ["verdict.py", "margins.py"])
+@pytest.mark.parametrize("name", ["verdict.py", "margins.py", "configs.py"])
 def test_the_rules_are_not_committed_while_an_attempt_is_open(name: str) -> None:
     path = f"claude/improvement-loop/tools/{name}"
     lock.refuse_rules_change([path], [])
@@ -2947,6 +3024,21 @@ def test_the_margins_match_the_ledgers_newest_mark(sealed_store: dict[str, str |
         margins.held("story-yours", "dev")
 
 
+def test_the_margins_judge_only_by_the_measures_they_were_made_with(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ladders are re-run after a measure changes. The margins are measured once."""
+    row = write_margins(sealed_store)
+    assert row["measures"] == lock.now()
+    margins.lower("story-yours", "story-yours-009", reading(-0.001, 0.0), reading(0.0))
+    save(sealed_store)
+    assert margins.held("story-yours", "dev") == {"siglip"}
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    with pytest.raises(guard.Refused, match=r"other measures.*owner"):
+        margins.held("story-yours", "dev")
+    assert margins.held(TRACK, "dev") == set()
+
+
 def test_the_ledgers_mark_needs_the_sealed_key(sealed_store: dict[str, str | None]) -> None:
     row = write_margins(sealed_store)
     held_ = json.loads(margins.FILE.read_text())
@@ -3015,7 +3107,7 @@ def test_a_shipped_fall_uses_up_the_allowance_and_the_rest_is_kept_count_of(
     assert tiers["validation"]["finished_beats_swaps"]["excess"] == pytest.approx(0.04)
     assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
     assert row is not None
-    assert set(row) == {"track", "kind", "attempt", "mark", "dev", "at"}
+    assert set(row) == {"track", "kind", "attempt", "mark", "measures", "dev", "at"}
     assert margins.lower(TRACK, "strongest-yours-009", reading(-1.0), reading(-1.0)) is None
 
 
@@ -3192,7 +3284,7 @@ def test_register_asks_whether_a_verdict_could_be_given_before_it_writes(
     desk.reviewed("a1", raw)
     null_ladder(TRACK, "validation", whole_ladder(TRACK, nulls=2))
     asked = ("register", str(desk.root / "attempt.json"), "--review", "a1")
-    with pytest.raises(guard.Refused, match="8 nulls"):
+    with pytest.raises(guard.Refused, match="16 nulls"):
         ran(*asked)
     assert ledger.read(ledger.REGISTRATIONS) == []
     null_ladder(TRACK, "validation")
@@ -3525,7 +3617,7 @@ def test_a_fixed_guard_that_failed_on_dev_stops_the_look(bench: Bench) -> None:
 
 def test_a_look_that_could_fall_outside_the_ladder_is_refused(bench: Bench) -> None:
     attempt = bench.attempt()
-    quick_row(attempt, overlap=0.21)
+    quick_row(attempt, overlap=0.201)
     with pytest.raises(guard.Refused, match="could fall outside it"):
         loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
 
@@ -3543,12 +3635,18 @@ def test_nothing_is_judged_after_what_it_was_registered_with_moved(
 ) -> None:
     attempt = bench.attempt()
     quick_row(attempt)
+    with monkeypatch.context() as moved:
+        moved.setattr(module, name, lambda *_: "moved")
+        with pytest.raises(guard.Refused, match=f"{says}.*close it with `loop record`"):
+            loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
     looked(attempt)
     monkeypatch.setattr(module, name, lambda *_: "moved")
-    with pytest.raises(guard.Refused, match=says):
-        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
-    with pytest.raises(guard.Refused, match=says):
-        ran("decide", attempt, "--quick-result", "q", "--reason", "r")
+    for ask in (
+        lambda: loop.refuse_unpinned(TRACK, attempt, [CANDIDATE]),
+        lambda: ran("decide", attempt, "--quick-result", "q", "--reason", "r"),
+    ):
+        with pytest.raises(guard.Refused, match=f"{says}.*put back what changed.*voids"):
+            ask()
 
 
 def test_validation_opens_only_after_the_pins_are_checked(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -12,9 +13,11 @@ SPEED_SLACK = 1.0
 MARGIN_SDS = 2.0
 STORY_YOURS_GAIN_SDS = 2.28
 SIGMAS = (0.03, 0.1, 0.3, 0.5, 1.0, 2.0)
-MIN_NULLS = 8
+MIN_NULLS = 16
 MIN_UNITS = 3
-KEPT_ON_VALIDATION = (0.78, 0.91)
+BAND_SLACK = 0.03
+PLACES_LOST = 1.5
+ROUNDING = 1e-12
 OUTSIDE = "outside the ladder"
 
 
@@ -205,6 +208,10 @@ class Bars:
         return Spread(max(about_mean.value, error), about_mean.rungs)
 
 
+def holds(gain: float, bar: float) -> bool:
+    return gain >= bar - ROUNDING
+
+
 def read_from(found: Spread) -> dict[str, Any]:
     return {"spread": found.value, "rungs": list(found.rungs)}
 
@@ -228,7 +235,7 @@ def guard_check(bars: Bars, name: str, sign: int, line: float | None) -> dict[st
     registered = {} if line is None else {"x": x, "line": line}
     return {
         "check": "not worse", "measure": name, "gain": gain, "bar": -bar, **registered,
-        **read_from(found), "ok": gain >= -bar,
+        **read_from(found), "ok": holds(gain, -bar),
     }  # fmt: skip
 
 
@@ -239,17 +246,20 @@ def fixed_check(
         raise NoMarginError(f"{guard.measure!r} has no margin on {tier}: {how_to_fix(track)}")
     gain, _ = needed(bars.paired, guard.measure, guard.sign)
     allowance = float(allowances[guard.measure])
-    noise = own_noise = MARGIN_SDS * own_error(bars.paired, guard.measure)
+    own_noise = MARGIN_SDS * own_error(bars.paired, guard.measure)
     detail: dict[str, Any] = {"allowance": allowance, "own_noise": own_noise}
     if guard.capped:
         found = bars.ordinary(guard.measure)
         x = MARGIN_SDS * found.value
-        noise = min(own_noise, x)
         detail |= {"x": x, **read_from(found)}
+    else:
+        x = PLACES_LOST / int(bars.paired[guard.measure]["units"])
+        detail |= {"x": x}
+    noise = min(own_noise, x)
     bar = -max(allowance, noise)
     shown = {} if tier == "validation" else {**detail, "bar": bar}
     return {
-        "check": "fixed", "measure": guard.measure, "gain": gain, **shown, "ok": gain >= bar,
+        "check": "fixed", "measure": guard.measure, "gain": gain, **shown, "ok": holds(gain, bar),
     }  # fmt: skip
 
 
@@ -278,9 +288,10 @@ def flagged(rule: Rule, bars: Bars, tier: str) -> list[dict[str, Any]]:
             continue
         try:
             bar = -MARGIN_SDS * bars.ordinary(name).value
-        except NoBarError:
+        except NoBarError as problem:
+            out.append({"measure": name, "gain": got[0], "unread": str(problem)})
             continue
-        if got[0] < bar:
+        if not holds(got[0], bar):
             out.append({"measure": name, "gain": got[0], "bar": bar})
     return out
 
@@ -346,7 +357,7 @@ def line_problem(track: str, lines: Any) -> str | None:
         if name not in dict(rule.not_worse):
             return f"{track} has no 'not worse' check on {name!r}"
         number = isinstance(line, int | float) and not isinstance(line, bool)
-        if not number or not math.isfinite(line) or line <= 0:
+        if not number or not 0 < line <= sys.float_info.max:
             return f"the line on {name!r} is not a positive number"
     return None
 
@@ -366,6 +377,17 @@ def unreadable(rule: Rule, rungs: list[dict[str, Any]], tier: str) -> list[str]:
     return problems
 
 
+def band(dev: list[dict[str, Any]], validation: list[dict[str, Any]]) -> tuple[float, float] | None:
+    """What share of a change's overlap on dev validation keeps, from the same nulls on both."""
+    there = {float(r["sigma"]): float(r["overlap"]) for r in validation}
+    kept = [
+        there[float(r["sigma"])] / float(r["overlap"])
+        for r in dev
+        if float(r["sigma"]) in there and r["overlap"]
+    ]
+    return (min(kept) - BAND_SLACK, max(kept) + BAND_SLACK) if kept else None
+
+
 def ready(
     track: str,
     ladder: list[dict[str, Any]],
@@ -373,6 +395,7 @@ def ready(
     tier: str,
     held: Collection[str],
     overlap: float | None = None,
+    dev: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """What a verdict on this tier would lack, each with the command that mends it."""
     rule = RULES[track]
@@ -393,13 +416,15 @@ def ready(
             problems.append(f"{tier}: {fixed.measure!r} rests on fewer than {MIN_UNITS} places")
         if fixed.measure not in held:
             problems.append(f"{tier}: {fixed.measure!r} has no margin: {how_to_fix(track)}")
-    if overlap is not None:
-        share = KEPT_ON_VALIDATION if tier == "validation" else (1.0, 1.0)
+    share = band(dev or [], ladder) if tier == "validation" else (1.0, 1.0)
+    if overlap is not None and share is None:
+        problems.append(f"dev's null ladder shares no rung with validation's: run {null}")
+    elif overlap is not None and share is not None:
         low, high = ends(ladder)
         if not (low <= overlap * share[0] and overlap * share[1] <= high):
             problems.append(
                 f"{tier}'s null ladder spans overlaps {low:.3f} to {high:.3f}, not the "
-                f"candidate's {overlap:.3f} on dev times {share[0]} to {share[1]}: a look could "
-                "fall outside it"
+                f"candidate's {overlap:.3f} on dev times {share[0]:.3f} to {share[1]:.3f}: a look "
+                "could fall outside it"
             )
     return problems

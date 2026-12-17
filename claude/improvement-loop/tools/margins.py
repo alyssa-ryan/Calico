@@ -11,6 +11,7 @@ import secrets
 from typing import TYPE_CHECKING, Any
 
 import ledger
+import lock
 import summarize
 import verdict
 from guard import REPO, SEALED_GIT, Refused, git
@@ -71,10 +72,20 @@ def undo() -> Callable[[], None]:
     return put_back
 
 
+def refuse_other_measures(track: str) -> None:
+    made_with = [r.get("measures") for r in ledger.read(ledger.MARGINS) if r["track"] == track][-1]
+    if made_with != lock.now():
+        raise Refused(
+            f"{track}'s fixed margins were measured with other measures, and they are measured "
+            "once: put the measures back, or ask the owner how the margins carry over"
+        )
+
+
 def allowances(track: str, tier: str) -> dict[str, float]:
     if ledger.margins_mark(track) is None:
         return {}
     rows = load()["tracks"][track].get(tier, {})
+    refuse_other_measures(track)
     return {name: float(row["allowance"]) for name, row in rows.items()}
 
 
@@ -160,6 +171,7 @@ def logged(track: str, held: dict[str, Any], row: dict[str, Any]) -> dict[str, A
         "track": track,
         **row,
         "mark": mark(held["key"], rows),
+        "measures": lock.now(),
         "dev": rows["dev"],
         "at": ledger.stamp(),
     }

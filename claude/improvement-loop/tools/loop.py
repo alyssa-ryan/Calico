@@ -210,16 +210,24 @@ def refuse_unready(
 ) -> None:
     """Refuses what a verdict could not decide, before a registration or a look is spent."""
     problems = []
-    for tier in TIERS_WITH_A_LADDER:
+    ladders = {
+        tier: ledger.pinned_ladder(attempt, tier) if attempt else ledger.ladder(track, tier)
+        for tier in TIERS_WITH_A_LADDER
+    }
+    for tier, rungs in ladders.items():
         null = f"`loop null {track}{'' if tier == 'validation' else f' --tier {tier}'}`"
-        rungs = ledger.pinned_ladder(attempt, tier) if attempt else ledger.ladder(track, tier)
         if rungs and ledger.ladder_measures(track, tier) != lock.now():
             problems.append(f"{tier}'s null ladder was made with other measures: run {null}")
         elif rungs and ledger.ladder_champion(track, tier) != configs.champion_sha256(track):
             problems.append(f"{tier}'s null ladder is of another champion: run {null}")
         else:
             problems += verdict.ready(
-                track, rungs, tier=tier, held=margins.held(track, tier), overlap=overlap
+                track,
+                rungs,
+                tier=tier,
+                held=margins.held(track, tier),
+                overlap=overlap,
+                dev=ladders["dev"],
             )
             if rungs and ledger.ladder_src(track, tier) != src_tree("HEAD"):
                 say(
@@ -302,8 +310,9 @@ def refuse_moved(row: dict[str, Any]) -> None:
         current=lock.now(),
         track=track,
         tier="validation",
+        go_on=go_on(row["id"]),
     )
-    lock.refuse_other_rules(row["rules"], track)
+    lock.refuse_other_rules(row["rules"], track, go_on(row["id"]))
     if row["champion"] != configs.champion_sha256(track):
         raise Refused(
             f"{track}'s champion changed since {row['id']} was registered: {go_on(row['id'])}"
@@ -878,6 +887,7 @@ def commit(
     open_ = [a for track in guard.TRACKS for a in ledger.open_attempts(track)]
     lock.refuse_change(lock.at("HEAD"), lock.with_files("HEAD", chosen), open_)
     lock.refuse_rules_change(chosen, open_)
+    lock.refuse_data_change(chosen, open_)
     on_record = configs.OPTION_DEFAULTS.relative_to(REPO).as_posix()
     if on_record in chosen:
         before_ = git("show", f"HEAD:{on_record}", check=False)

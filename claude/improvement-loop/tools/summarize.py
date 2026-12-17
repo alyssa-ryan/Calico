@@ -270,8 +270,12 @@ def story_measures(res: Results) -> dict[str, Measure]:
     )
     out["filled"] = over_pools([(s["places"], min(1.0, len(s["stories"]) / s["k"])) for s in sets])
     where = together(res["finished_places"]) if done else []
-    out["finished_beats_swaps"] = pooled(
-        [(u, float(v), 1.0) for u, v in zip(where, done, strict=True)], "stories"
+    stories: dict[str, list[float]] = collections.defaultdict(list)
+    for unit, beats in zip(where, done, strict=True):
+        stories[unit].append(float(beats))
+    out["finished_beats_swaps"] = by_place_mean(
+        [(unit, sum(beats), float(len(beats))) for unit, beats in sorted(stories.items())],
+        "stories",
     )
     return out
 

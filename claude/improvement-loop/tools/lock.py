@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 import ledger
@@ -54,7 +55,8 @@ MEASURES_IN = {
     HARNESS: MEASURES_IN_HARNESS,
     SPLITS: ("tier_of_key", "late_files", "photos_in"),
 }
-RULE_FILES = ("tools/verdict.py", "tools/margins.py")
+RULE_FILES = ("tools/verdict.py", "tools/margins.py", "tools/configs.py")
+DATA_FILES = ("places.json", "look-alikes-*.json")
 
 
 def definitions(file: str, text: str, names: tuple[str, ...]) -> list[str]:
@@ -79,8 +81,8 @@ def digest(read: Callable[[str], str]) -> str:
 def data_digest() -> str:
     """The data files that decide what is in a pool, as they stand in this checkout."""
     frozen = LOOP / "splits"
-    late = sorted(frozen.glob("look-alikes-*.json"))
-    named = (REPO / ".private" / "place-words.toml", frozen / "places.json", *late)
+    places, late = DATA_FILES
+    named = (REPO / ".private" / "place-words.toml", frozen / places, *sorted(frozen.glob(late)))
     parts = [
         f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else '-'}"
         for path in named
@@ -137,22 +139,40 @@ def refuse_rules_change(chosen: Iterable[str], open_attempts: list[str]) -> None
         )
 
 
-def refuse_other_rules(registered: str, track: str) -> None:
+def refuse_data_change(chosen: Iterable[str], open_attempts: list[str]) -> None:
+    frozen = PurePosixPath(repo_path("splits"))
+    changed = sorted(
+        path
+        for path in chosen
+        if PurePosixPath(path).parent == frozen
+        and any(PurePosixPath(path).match(pattern) for pattern in DATA_FILES)
+    )
+    if changed and open_attempts:
+        raise Refused(
+            f"{changed} decide what is in a pool, which changes the measures {open_attempts} were "
+            "registered with: close them first"
+        )
+
+
+def refuse_other_rules(registered: str, track: str, go_on: str) -> None:
     if registered != rules_now(track):
         raise Refused(
-            "the verdict's rules (tools/verdict.py, tools/margins.py or the track's margins) "
-            "changed since this attempt was registered, so it cannot be judged by them"
+            f"the verdict's rules ({', '.join(RULE_FILES)} or the track's margins) changed since "
+            f"this attempt was registered: {go_on}"
         )
 
 
 def refuse_stale(
-    *, registered: str | None, ladder: str | None, current: str, track: str, tier: str
+    *,
+    registered: str | None,
+    ladder: str | None,
+    current: str,
+    track: str,
+    tier: str,
+    go_on: str = "",
 ) -> None:
     if registered is not None and registered != current:
-        raise Refused(
-            "the measures changed since this attempt was registered; it cannot be judged by "
-            "them. Close it (`loop record`) and register again"
-        )
+        raise Refused(f"the measures changed since this attempt was registered: {go_on}")
     if ladder != current:
         flag = "" if tier == "validation" else f" --tier {tier}"
         raise Refused(

@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import secrets
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import ledger
@@ -23,6 +24,14 @@ FILE = ledger.BOOKS / "fixed-margins.json"
 SAVE = "ask the owner to run `make sealed-save`"
 
 
+@dataclass(frozen=True)
+class Pair:
+    """The two configs a margin lies between, by what they do."""
+
+    past: str
+    then: str
+
+
 def blob(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
@@ -35,8 +44,8 @@ def sealed_blob() -> str | None:
     return out[2] if out else None
 
 
-def mark(key: str, rows: dict[str, Any]) -> str:
-    text = json.dumps(rows, sort_keys=True).encode()
+def mark(key: str, rows: dict[str, Any], nonce: str) -> str:
+    text = (nonce + json.dumps(rows, sort_keys=True)).encode()
     return hmac.new(bytes.fromhex(key), text, hashlib.sha256).hexdigest()
 
 
@@ -51,7 +60,8 @@ def load() -> dict[str, Any]:
         )
     held = dict(json.loads(data))
     for track, rows in held["tracks"].items():
-        if mark(held["key"], rows) != ledger.margins_mark(track):
+        row = ledger.margins_row(track) or {}
+        if mark(held["key"], rows, row.get("nonce", "")) != row.get("mark"):
             raise Refused(f"{FILE.name} does not match the ledger's newest row for {track}")
     return held
 
@@ -72,12 +82,36 @@ def undo() -> Callable[[], None]:
     return put_back
 
 
+def last(track: str, field: str) -> Any:
+    """What the newest of a track's rows that holds a field says."""
+    rows = [r for r in ledger.read(ledger.MARGINS) if r["track"] == track and field in r]
+    return rows[-1][field] if rows else None
+
+
+def outdated(track: str) -> str | None:
+    if ledger.margins_mark(track) is None or last(track, "measures") == lock.now():
+        return None
+    return (
+        f"{track}'s fixed margins were measured with other measures: put the measures back, "
+        f"or ask the owner to run `loop carry {track} --reason …`"
+    )
+
+
 def refuse_other_measures(track: str) -> None:
-    made_with = [r.get("measures") for r in ledger.read(ledger.MARGINS) if r["track"] == track][-1]
-    if made_with != lock.now():
+    problem = outdated(track)
+    if problem:
+        raise Refused(problem)
+
+
+def guards(track: str) -> list[list[Any]]:
+    return [[f.measure, f.sign, list(f.tiers)] for f in verdict.RULES[track].fixed]
+
+
+def refuse_other_guards(track: str) -> None:
+    if last(track, "guards") != guards(track):
         raise Refused(
-            f"{track}'s fixed margins were measured with other measures, and they are measured "
-            "once: put the measures back, or ask the owner how the margins carry over"
+            f"{track} has other fixed guards than its margins were measured for: put them back, "
+            "or change them by a patch that also says what becomes of the margins"
         )
 
 
@@ -85,6 +119,7 @@ def allowances(track: str, tier: str) -> dict[str, float]:
     if ledger.margins_mark(track) is None:
         return {}
     rows = load()["tracks"][track].get(tier, {})
+    refuse_other_guards(track)
     refuse_other_measures(track)
     return {name: float(row["allowance"]) for name, row in rows.items()}
 
@@ -106,9 +141,13 @@ def decide(
     )
 
 
-def refuse_written(track: str) -> None:
+def refuse_unfixed(track: str) -> None:
     if not verdict.RULES[track].fixed:
         raise Refused(f"{track} has no fixed guard")
+
+
+def refuse_written(track: str) -> None:
+    refuse_unfixed(track)
     if ledger.margins_mark(track) is not None:
         raise Refused(f"{track}'s margins are already written; they are measured once")
 
@@ -118,7 +157,7 @@ def refer(row: dict[str, Any]) -> dict[str, Any]:
     entry = {
         **row,
         "kind": "reference",
-        "guards": [[f.measure, list(f.tiers)] for f in verdict.RULES[row["track"]].fixed],
+        "guards": guards(row["track"]),
         "margin": "max(0, what the champion gave up against the reference)",
         "at": ledger.stamp(),
     }
@@ -134,12 +173,33 @@ def reference(track: str) -> dict[str, Any]:
     return rows[-1]
 
 
-def measured(track: str, tier: str, report: dict[str, Any]) -> dict[str, Any]:
+def to_carry(track: str) -> Pair:
+    """The pair a track's margins were measured from, if the margins may be carried."""
+    if ledger.margins_mark(track) is None:
+        refuse_unfixed(track)
+        raise Refused(f"{track} has no margins to carry: {verdict.how_to_fix(track)}")
+    load()
+    refuse_other_guards(track)
+    if outdated(track) is None:
+        raise Refused(f"{track}'s margins are of the measures as they are: nothing to carry")
+    return Pair(past=last(track, "reference")["options_sha256"], then=last(track, "champion"))
+
+
+def named(report: dict[str, Any], options_sha256: str) -> str:
+    for name, config in report["configs"].items():
+        if config["options_sha256"] == options_sha256:
+            return str(name)
+    raise Refused(f"the report does not hold the config that does {options_sha256[:12]}")
+
+
+def changes(
+    track: str, tier: str, report: dict[str, Any], before: str, after: str
+) -> dict[str, float]:
+    """What each fixed guard's measure gained from one config to another."""
     if (report["track"], report["tier"]) != (track, tier):
         raise Refused(f"the report is of {report['track']} on {report['tier']}")
-    (past,) = (name for name in report["configs"] if name != report["champion"])
-    paired = summarize.paired(report, past, report["champion"])
-    rows = {}
+    paired = summarize.paired(report, before, after)
+    gains = {}
     for fixed in verdict.RULES[track].fixed:
         if tier not in fixed.tiers:
             continue
@@ -148,13 +208,28 @@ def measured(track: str, tier: str, report: dict[str, Any]) -> dict[str, Any]:
             raise Refused(
                 f"{fixed.measure!r} on {tier} rests on fewer than {verdict.MIN_UNITS} places"
             )
-        margin = max(0.0, -fixed.sign * float(found["difference"]))
-        rows[fixed.measure] = {"m": margin, "allowance": margin, "excess": 0.0}
-    return rows
+        gains[fixed.measure] = fixed.sign * float(found["difference"])
+    return gains
+
+
+def fall(gain: float) -> float:
+    return max(0.0, -gain)
+
+
+def measured(track: str, tier: str, report: dict[str, Any]) -> dict[str, Any]:
+    (past,) = (name for name in report["configs"] if name != report["champion"])
+    return {
+        name: {"gain": gain, "m": fall(gain), "allowance": fall(gain), "excess": 0.0}
+        for name, gain in changes(track, tier, report, past, report["champion"]).items()
+    }
 
 
 def write(
-    track: str, reports: Mapping[str, dict[str, Any]], hashes: Mapping[str, str]
+    track: str,
+    reports: Mapping[str, dict[str, Any]],
+    hashes: Mapping[str, str],
+    *,
+    trees: Mapping[str, str],
 ) -> dict[str, Any]:
     reference(track)
     rows = {tier: measured(track, tier, report) for tier, report in reports.items()}
@@ -162,16 +237,70 @@ def write(
     kept: dict[str, Any] = load() if others else {"key": secrets.token_hex(32), "tracks": {}}
     kept["tracks"][track] = rows
     save(kept)
-    return logged(track, kept, {"kind": "written", "reports": dict(hashes)})
+    return logged(track, kept, {"kind": "written", **made_from(reports, hashes, trees)})
+
+
+def made_from(
+    reports: Mapping[str, dict[str, Any]], hashes: Mapping[str, str], trees: Mapping[str, str]
+) -> dict[str, Any]:
+    return {
+        "reports": dict(hashes),
+        "trees": dict(trees),
+        "snapshot": reports["dev"]["snapshot"],
+    }
+
+
+def tightened(row: dict[str, float], gain: float, since: float) -> dict[str, float]:
+    """A margin by new measures: `gain` is the first pair's, `since` today's champion's on it."""
+    m = min(row["m"], fall(gain))
+    left_then = row["allowance"] - (row["m"] - m)
+    left_now = m - fall(since)
+    return {
+        "gain": gain,
+        "m": m,
+        "allowance": max(0.0, min(left_then, left_now)),
+        "excess": max(row["excess"] + fall(left_then), fall(left_now)),
+    }
+
+
+def carry(
+    track: str,
+    reports: Mapping[str, dict[str, Any]],
+    hashes: Mapping[str, str],
+    *,
+    trees: Mapping[str, str],
+    reason: str,
+) -> dict[str, Any]:
+    """Takes a track's margins over a change of measures. No allowance grows."""
+    pair = to_carry(track)
+    kept = load()
+    rows = kept["tracks"][track]
+    for tier, report in reports.items():
+        then, now = named(report, pair.then), report["champion"]
+        gains = changes(track, tier, report, named(report, pair.past), then)
+        since = changes(track, tier, report, then, now) if now != then else {}
+        for name, gain in gains.items():
+            rows[tier][name] = tightened(rows[tier][name], gain, since.get(name, 0.0))
+    entry = {
+        "kind": "carried",
+        "reason": reason,
+        "from": last(track, "measures"),
+        **made_from(reports, hashes, trees),
+    }
+    save(kept)
+    return logged(track, kept, entry)
 
 
 def logged(track: str, held: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     rows = held["tracks"][track]
+    nonce = secrets.token_hex(16)
     entry = {
         "track": track,
         **row,
-        "mark": mark(held["key"], rows),
+        "nonce": nonce,
+        "mark": mark(held["key"], rows, nonce),
         "measures": lock.now(),
+        "guards": guards(track),
         "dev": rows["dev"],
         "at": ledger.stamp(),
     }
@@ -189,8 +318,8 @@ def lower(
     for tier, found in (("validation", validation), ("dev", dev)):
         gains = {c["measure"]: float(c["gain"]) for c in found["checks"] if c["check"] == "fixed"}
         for name, row in held["tracks"][track][tier].items():
-            fall = max(0.0, -gains[name])
-            row["excess"] += max(0.0, fall - row["allowance"])
-            row["allowance"] = max(0.0, row["allowance"] - fall)
+            left = row["allowance"] - fall(gains[name])
+            row["excess"] += fall(left)
+            row["allowance"] = max(0.0, left)
     save(held)
     return logged(track, held, {"kind": "lowered", "attempt": attempt})

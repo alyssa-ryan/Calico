@@ -262,10 +262,16 @@ def references(track: str) -> list[dict[str, Any]]:
     return [r["reference"] for r in read(MARGINS) if r["track"] == track and "reference" in r]
 
 
+def margins_row(track: str) -> dict[str, Any] | None:
+    """The newest row that marks a track's fixed margins."""
+    rows = [r for r in read(MARGINS) if r["track"] == track and "mark" in r]
+    return rows[-1] if rows else None
+
+
 def margins_mark(track: str) -> str | None:
     """The keyed hash of a track's fixed margins, as last written."""
-    marks = [r["mark"] for r in read(MARGINS) if r["track"] == track and "mark" in r]
-    return marks[-1] if marks else None
+    row = margins_row(track)
+    return None if row is None else str(row["mark"])
 
 
 LADDERS = {"validation": "ladder", "dev": "dev_ladder"}

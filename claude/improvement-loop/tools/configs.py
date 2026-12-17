@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import tomllib
@@ -136,6 +137,19 @@ def champion(track: str) -> Path:
 
 def champion_sha256(track: str) -> str:
     return options_sha256(champion(track))
+
+
+def with_options(track: str, wanted: str) -> Path:
+    """A track's config that does what a hash on record says, other than `champion.toml`."""
+    folder = champion(track).parent
+    for path in sorted(folder.glob("*.toml")):
+        with contextlib.suppress(Refused, InvalidRequestError):
+            if path != champion(track) and options_sha256(path) == wanted:
+                return path
+    raise Refused(
+        f"no config of {track} does what {wanted[:12]} did: ask the owner to restore it to "
+        f"tracks/{track}/"
+    )
 
 
 def versions(path: Path) -> Iterator[str]:

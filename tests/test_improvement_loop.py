@@ -1119,11 +1119,11 @@ def test_a_ladder_that_lacks_a_guards_spread_gives_no_verdict() -> None:
 
 
 def test_story_yours_gains_clear_a_wider_bar_than_its_guards() -> None:
-    between = yours(story(measured(0.0215, 0.01, 0.03), HELD))
+    between = yours(story(measured(0.0235, 0.01, 0.03), HELD))
     assert between["decision"] == "partial"
-    assert check(between, "gain", "rated_auc")["bar"] == pytest.approx(0.0228)
+    assert check(between, "gain", "rated_auc")["bar"] == pytest.approx(0.0252)
     assert check(between, "not worse", "rated_auc")["bar"] == pytest.approx(-0.02)
-    assert yours(story(measured(0.023, 0.01, 0.03), HELD))["decision"] == "pass"
+    assert yours(story(measured(0.0255, 0.01, 0.03), HELD))["decision"] == "pass"
     general = decided("story-general", story(HELD, measured(-0.021, -0.03, -0.01)), STORY_LADDER)
     assert general["decision"] == "pass"
 
@@ -3043,6 +3043,7 @@ def margins_report(tier: str, siglip: float, finished: float, units: int = 5) ->
         "tier": tier,
         "champion": "now",
         "configs": {"now": {}, "past": {}},
+        "snapshot": "home-1",
         "paired": paired,
     }
 
@@ -3062,6 +3063,8 @@ def sealed_store(books: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str 
     monkeypatch.setattr(margins, "sealed_blob", lambda: store["blob"])
 
     def paired(report: dict[str, Any], before: str, after: str) -> dict[str, Any]:
+        if (before, after) == ("now", "later"):
+            return dict(report["since"])
         assert (before, after) == ("past", "now")
         return dict(report["paired"])
 
@@ -3079,7 +3082,7 @@ def write_margins(store: dict[str, str | None] | None = None) -> dict[str, Any]:
         "validation": margins_report("validation", -0.0123, 0.2),
     }
     margins.refer(REFERENCE)
-    row = margins.write("story-yours", reports, {"dev": "a", "validation": "b"})
+    row = margins.write("story-yours", reports, {"dev": "a", "validation": "b"}, trees=TREES)
     if store is not None:
         save(store)
     return row
@@ -3092,10 +3095,14 @@ def test_the_margins_are_what_the_past_change_gave_up_and_never_negative(
     assert margins.held("story-yours", "dev") == {"siglip"}
     assert margins.held("story-yours", "validation") == {"siglip", "finished_beats_swaps"}
     tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
-    assert tiers["dev"] == {"siglip": {"m": 0.004, "allowance": 0.004, "excess": 0.0}}
+    assert tiers["dev"] == {
+        "siglip": {"gain": -0.004, "m": 0.004, "allowance": 0.004, "excess": 0.0}
+    }
     assert tiers["validation"]["siglip"]["m"] == 0.0123
     assert tiers["validation"]["finished_beats_swaps"]["m"] == 0.0
+    assert tiers["validation"]["finished_beats_swaps"]["gain"] == 0.2
     assert row["kind"] == "written"
+    assert (row["snapshot"], row["trees"]) == ("home-1", TREES)
     assert row["dev"] == tiers["dev"]
     assert "0.0123" not in ledger.MARGINS.read_text()
 
@@ -3124,7 +3131,7 @@ def test_a_margin_that_rests_on_too_few_places_is_not_written(
         "validation": margins_report("validation", 0.0, 0.0),
     }
     with pytest.raises(guard.Refused, match="fewer than 3 places"):
-        margins.write("story-yours", reports, {"dev": "a", "validation": "b"})
+        margins.write("story-yours", reports, {"dev": "a", "validation": "b"}, trees=TREES)
     assert not margins.FILE.exists()
 
 
@@ -3138,7 +3145,7 @@ def test_the_margins_are_read_only_as_the_sealed_store_holds_them(
     forged = json.loads(margins.FILE.read_text())
     forged["tracks"]["story-yours"]["validation"]["siglip"]["allowance"] = 9.0
     margins.FILE.write_text(json.dumps(forged))
-    mark("story-yours", margins.mark(forged["key"], forged["tracks"]["story-yours"]))
+    mark("story-yours", margins.mark(forged["key"], forged["tracks"]["story-yours"], ""))
     with pytest.raises(guard.Refused, match="sealed store"):
         margins.held("story-yours", "validation")
 
@@ -3159,9 +3166,213 @@ def test_the_margins_judge_only_by_the_measures_they_were_made_with(
     save(sealed_store)
     assert margins.held("story-yours", "dev") == {"siglip"}
     monkeypatch.setattr(lock, "now", lambda: "new measures")
-    with pytest.raises(guard.Refused, match=r"other measures.*owner"):
+    with pytest.raises(guard.Refused, match=r"other measures.*owner.*loop carry story-yours"):
         margins.held("story-yours", "dev")
     assert margins.held(TRACK, "dev") == set()
+
+
+PAIR = {"now": "8" * 64, "past": "7" * 64}
+
+
+def carry_report(
+    tier: str,
+    siglip: float,
+    finished: float,
+    units: int = 5,
+    since: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """The pair run again, and with `since` what a later champion gave up after it."""
+    report = margins_report(tier, siglip, finished, units)
+    report["configs"] = {name: {"options_sha256": sha} for name, sha in PAIR.items()}
+    if since is not None:
+        report["champion"] = "later"
+        report["configs"]["later"] = {"options_sha256": "9" * 64}
+        report["since"] = margins_report(tier, *since)["paired"]
+    return report
+
+
+def carry_margins(
+    dev: float, validation: float, finished: float = 0.2, since: tuple[float, float] | None = None
+) -> dict[str, Any]:
+    reports = {
+        "dev": carry_report("dev", dev, -0.5, since=since and (0.0, 0.0)),
+        "validation": carry_report("validation", validation, finished, since=since),
+    }
+    return margins.carry(
+        "story-yours", reports, {"dev": "c", "validation": "d"}, trees=TREES, reason="why"
+    )
+
+
+def held_rows() -> dict[str, Any]:
+    return dict(json.loads(margins.FILE.read_text())["tracks"]["story-yours"])
+
+
+def test_a_carry_the_change_did_not_touch_moves_no_margin(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = write_margins(sealed_store)
+    before = held_rows()
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    row = carry_margins(-0.004, -0.0123)
+    assert held_rows() == before
+    assert (row["kind"], row["reason"], row["from"]) == ("carried", "why", first["measures"])
+    assert (row["measures"], row["snapshot"], row["trees"]) == ("new measures", "home-1", TREES)
+    assert row["reports"] == {"dev": "c", "validation": "d"}
+    save(sealed_store)
+    assert margins.held("story-yours", "dev") == {"siglip"}
+
+
+def test_the_ledger_does_not_tell_whether_a_carry_moved_a_margin(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = write_margins(sealed_store)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    same = carry_margins(-0.004, -0.0123)
+    assert same["dev"] == first["dev"]
+    assert same["mark"] != first["mark"]
+
+
+@pytest.mark.parametrize(
+    ("now", "m", "allowance", "excess"),
+    [
+        (-0.0200, 0.0123, 0.0023, 0.0),
+        (-0.0113, 0.0113, 0.0013, 0.0),
+        (-0.0050, 0.0050, 0.0, 0.0050),
+        (0.3, 0.0, 0.0, 0.0100),
+    ],
+)
+def test_a_carry_shrinks_what_is_left_as_the_margin_shrank(  # noqa: PLR0917
+    now: float,
+    m: float,
+    allowance: float,
+    excess: float,
+    sealed_store: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_margins(sealed_store)
+    margins.lower("story-yours", "story-yours-009", reading(-0.01, -0.02), reading(0.0))
+    save(sealed_store)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    carry_margins(-0.004, now, finished=-0.4, since=(-0.01, -0.02))
+    rows = held_rows()["validation"]
+    assert rows["siglip"] == {
+        "gain": now,
+        "m": pytest.approx(m),
+        "allowance": pytest.approx(allowance),
+        "excess": pytest.approx(excess),
+    }
+    finished = rows["finished_beats_swaps"]
+    assert finished == {"gain": -0.4, "m": 0, "allowance": 0, "excess": pytest.approx(0.02)}
+
+
+@pytest.mark.parametrize(
+    ("since", "allowance", "excess"),
+    [(-0.002, 0.0103, 0.0), (-0.010, 0.0023, 0.0), (-0.015, 0.0, 0.0027), (0.05, 0.0103, 0.0)],
+)
+def test_a_carry_counts_what_was_shipped_by_the_new_measure_too(
+    since: float,
+    allowance: float,
+    excess: float,
+    sealed_store: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_margins(sealed_store)
+    margins.lower("story-yours", "story-yours-009", reading(-0.002, 0.0), reading(0.0))
+    save(sealed_store)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    carry_margins(-0.004, -0.0123, since=(since, 0.0))
+    row = held_rows()["validation"]["siglip"]
+    assert row["m"] == 0.0123
+    assert row["allowance"] == pytest.approx(allowance)
+    assert row["excess"] == pytest.approx(excess)
+
+
+def test_a_second_carry_back_gives_nothing_back(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_margins(sealed_store)
+    for measures, siglip in (("new", -0.005), ("old again", -0.0123)):
+        monkeypatch.setattr(lock, "now", lambda now=measures: now)
+        carry_margins(-0.004, siglip)
+        save(sealed_store)
+    assert held_rows()["validation"]["siglip"]["allowance"] == pytest.approx(0.005)
+
+
+def test_a_carry_tells_no_validation_margin(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_margins(sealed_store)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    row = carry_margins(-0.003, -0.0077)
+    assert row["dev"] == held_rows()["dev"]
+    assert row["dev"]["siglip"]["m"] == 0.003
+    for number in ("0.0077", "0.0123"):
+        assert number not in ledger.MARGINS.read_text()
+
+
+def test_only_written_margins_of_other_measures_are_carried(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(guard.Refused, match="no fixed guard"):
+        margins.to_carry(TRACK)
+    with pytest.raises(guard.Refused, match="loop margins story-yours"):
+        margins.to_carry("story-yours")
+    margins.refer(REFERENCE)
+    with pytest.raises(guard.Refused, match="loop margins story-yours"):
+        margins.to_carry("story-yours")
+    reports = {t: margins_report(t, -0.004, 0.0) for t in ("dev", "validation")}
+    margins.write("story-yours", reports, {"dev": "a", "validation": "b"}, trees=TREES)
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        margins.to_carry("story-yours")
+    save(sealed_store)
+    with pytest.raises(guard.Refused, match="nothing to carry"):
+        margins.to_carry("story-yours")
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    assert margins.to_carry("story-yours") == margins.Pair(past="7" * 64, then="8" * 64)
+
+
+SIGLIP, FINISHED = verdict.RULES["story-yours"].fixed
+
+
+@pytest.mark.parametrize(
+    "fixed",
+    [
+        (),
+        (SIGLIP,),
+        (SIGLIP, FINISHED, dataclasses.replace(SIGLIP, measure="within")),
+        (dataclasses.replace(SIGLIP, sign=-1), FINISHED),
+        (SIGLIP, dataclasses.replace(FINISHED, tiers=("dev", "validation"))),
+    ],
+)
+def test_margins_judge_only_the_guards_they_were_made_for(
+    fixed: tuple[verdict.Fixed, ...],
+    sealed_store: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_margins(sealed_store)
+    rule = dataclasses.replace(verdict.RULES["story-yours"], fixed=fixed)
+    monkeypatch.setitem(verdict.RULES, "story-yours", rule)
+    with pytest.raises(guard.Refused, match=r"other fixed guards.*patch"):
+        margins.held("story-yours", "validation")
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    with pytest.raises(guard.Refused, match=r"other fixed guards.*patch"):
+        margins.to_carry("story-yours")
+
+
+def test_a_carry_that_cannot_be_read_changes_nothing(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_margins(sealed_store)
+    before = margins.FILE.read_bytes(), ledger.MARGINS.read_bytes()
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    lost = carry_report("dev", -0.004, 0.0)
+    del lost["configs"]["past"]
+    few = carry_report("dev", -0.004, 0.0, units=2)
+    for dev, says in ((few, "fewer than 3 places"), (lost, "does not hold")):
+        reports = {"dev": dev, "validation": carry_report("validation", -0.004, 0.0)}
+        with pytest.raises(guard.Refused, match=says):
+            margins.carry("story-yours", reports, {}, trees=TREES, reason="r")
+    assert (margins.FILE.read_bytes(), ledger.MARGINS.read_bytes()) == before
 
 
 def test_the_ledgers_mark_needs_the_sealed_key(sealed_store: dict[str, str | None]) -> None:
@@ -3169,8 +3380,9 @@ def test_the_ledgers_mark_needs_the_sealed_key(sealed_store: dict[str, str | Non
     held_ = json.loads(margins.FILE.read_text())
     rows = held_["tracks"]["story-yours"]
     assert len(bytes.fromhex(held_["key"])) == 32
-    assert margins.mark(held_["key"], rows) == row["mark"] == ledger.margins_mark("story-yours")
-    assert margins.mark("00" * 32, rows) != row["mark"]
+    marked = margins.mark(held_["key"], rows, row["nonce"])
+    assert marked == row["mark"] == ledger.margins_mark("story-yours")
+    assert margins.mark("00" * 32, rows, row["nonce"]) != row["mark"]
     text = json.dumps(rows, sort_keys=True).encode()
     assert hashlib.sha256(text).hexdigest() != row["mark"]
 
@@ -3218,7 +3430,8 @@ def test_a_shipped_fall_uses_up_the_allowance_and_the_rest_is_kept_count_of(
     tiers = json.loads(margins.FILE.read_text())["tracks"]["story-yours"]
     assert tiers["validation"]["siglip"]["allowance"] == pytest.approx(0.0023)
     assert tiers["validation"]["siglip"]["m"] == 0.0123
-    assert tiers["validation"]["finished_beats_swaps"] == {"m": 0, "allowance": 0, "excess": 0}
+    finished = tiers["validation"]["finished_beats_swaps"]
+    assert finished == {"gain": 0.2, "m": 0, "allowance": 0, "excess": 0}
     assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
     with pytest.raises(guard.Refused, match="make sealed-save"):
         margins.lower("story-yours", "story-yours-010", reading(0.0, 0.0), reading(0.0))
@@ -3232,7 +3445,9 @@ def test_a_shipped_fall_uses_up_the_allowance_and_the_rest_is_kept_count_of(
     assert tiers["validation"]["finished_beats_swaps"]["excess"] == pytest.approx(0.04)
     assert tiers["dev"]["siglip"]["allowance"] == pytest.approx(0.003)
     assert row is not None
-    assert set(row) == {"track", "kind", "attempt", "mark", "measures", "dev", "at"}
+    assert set(row) == {
+        "track", "kind", "attempt", "nonce", "mark", "measures", "guards", "dev", "at"
+    }  # fmt: skip
     assert margins.lower(TRACK, "strongest-yours-009", reading(-1.0), reading(-1.0)) is None
 
 
@@ -3977,6 +4192,199 @@ def test_the_margins_are_measured_once_from_a_committed_reference(
     assert running[-1][0] == [dev.relative_to(tmp_path).as_posix(), "margins.jsonl"]
     with pytest.raises(guard.Refused, match="already written"):
         ran("margins", "story-yours")
+
+
+@pytest.fixture
+def carrying(
+    running: list[tuple[list[str], str]],
+    sealed_store: dict[str, str | None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, list[str], Path]]:
+    """Margins written, then the measures changed; the harness is a stand-in."""
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(ledger, "verify_splits", list)
+    monkeypatch.setattr(loop, "STATE", tmp_path / ".loop")
+    monkeypatch.setattr(guard, "LOOP", tmp_path / "claude" / "improvement-loop")
+    monkeypatch.setattr(
+        configs, "with_options", lambda track, sha: Path(f"{track}-{sha[0]}.toml"), raising=False
+    )
+    write_margins(sealed_store)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    ran_on: list[tuple[str, list[str], Path]] = []
+
+    def harness(_track: str, tier: str, given: list[Path], out: Path) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(tier)
+        ran_on.append((tier, [p.name for p in given], out))
+
+    drops = {"dev": -0.003, "validation": -0.0077}
+    monkeypatch.setattr(loop, "current_home", lambda: Path("homes/home-1"))
+    monkeypatch.setattr(loop, "run_harness", harness)
+    monkeypatch.setattr(
+        summarize,
+        "read_report",
+        lambda path: carry_report(path.read_text(), drops[path.read_text()], 0.0, since=(0, 0)),
+    )
+    return ran_on
+
+
+def test_the_margins_are_carried_over_a_change_of_measures(
+    carrying: list[tuple[str, list[str], Path]],
+    running: list[tuple[list[str], str]],
+    sealed_store: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(configs, "champion_sha256", lambda _: "9" * 64)
+    ran("carry", "story-yours", "--reason", "the look-alikes grew")
+    out = capsys.readouterr().out
+    assert "make sealed-save" in out
+    assert "0.0077" not in out
+    (_, given, dev), (_, again, validation) = carrying
+    assert given == again == ["story-yours-7.toml", "story-yours-8.toml"]
+    assert dev.exists()
+    assert not validation.exists()
+    assert "/.loop/cache/margins/" in validation.as_posix()
+    (kept, book), message = running[-1]
+    assert dev.as_posix().endswith(f"/{kept}")
+    assert book == "margins.jsonl"
+    assert message == "Loop: story-yours margins carried to the measures as they are"
+    save(sealed_store)
+    assert held_rows()["validation"]["siglip"]["m"] == 0.0077
+    with pytest.raises(guard.Refused, match="nothing to carry"):
+        ran("carry", "story-yours", "--reason", "again")
+
+
+def test_a_carry_does_not_name_the_champion_twice(
+    carrying: list[tuple[str, list[str], Path]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(configs, "champion_sha256", lambda _: "8" * 64)
+    ran("carry", "story-yours", "--reason", "r")
+    assert [given for _, given, _ in carrying] == [["story-yours-7.toml"]] * 2
+
+
+def test_a_carry_is_refused_before_anything_runs(
+    carrying: list[tuple[str, list[str], Path]],
+    sealed_store: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as m:
+        m.setattr(ledger, "open_attempts", lambda _: ["story-yours-009"])
+        with pytest.raises(guard.Refused, match="story-yours-009"):
+            ran("carry", "story-yours", "--reason", "r")
+    with monkeypatch.context() as m:
+        m.setattr(ledger, "verify_splits", lambda: ["places.json"])
+        with pytest.raises(guard.Refused, match=r"places\.json"):
+            ran("carry", "story-yours", "--reason", "r")
+    with monkeypatch.context() as m:
+        m.setattr(loop, "uncommitted", lambda: ["src/x.py"])
+        with pytest.raises(guard.Refused, match="commit first"):
+            ran("carry", "story-yours", "--reason", "r")
+    with monkeypatch.context() as m:
+        m.setattr(loop, "current_home", lambda: Path("homes/home-2"))
+        with pytest.raises(guard.Refused, match=r"home-1.*--another-home"):
+            ran("carry", "story-yours", "--reason", "r")
+    sealed_store["blob"] = None
+    with pytest.raises(guard.Refused, match="make sealed-save"):
+        ran("carry", "story-yours", "--reason", "r")
+    assert carrying == []
+
+
+def test_the_owner_may_carry_over_another_copy_of_the_home(
+    carrying: list[tuple[str, list[str], Path]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loop, "current_home", lambda: Path("homes/home-2"))
+    ran("carry", "story-yours", "--reason", "r", "--another-home")
+    assert [tier for tier, _, _ in carrying] == ["dev", "validation"]
+
+
+@pytest.mark.parametrize("command", ["margins", "carry"])
+@pytest.mark.parametrize("fails", ["harness", "report"])
+def test_validations_report_is_deleted_when_its_run_fails(
+    command: str,
+    fails: str,
+    carrying: list[tuple[str, list[str], Path]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if command == "margins":
+        ledger.MARGINS.unlink()
+        margins.FILE.unlink()
+        monkeypatch.setattr(guard, "track_config", lambda _, path: REPO_ROOT / path)
+        ran("reference", "story-yours", "--config", SY1, "--reason", "r")
+    rows = ledger.MARGINS.read_bytes()
+    file = margins.FILE.read_bytes() if margins.FILE.exists() else None
+    outs: list[Path] = []
+
+    def harness(_track: str, tier: str, _given: list[Path], out: Path) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(tier)
+        outs.append(out)
+        if fails == "harness" and tier == "validation":
+            raise guard.Refused("exit 1")
+
+    def unreadable(path: Path) -> dict[str, Any]:
+        raise ValueError(path.name)
+
+    monkeypatch.setattr(loop, "run_harness", harness)
+    monkeypatch.setattr(summarize, "read_report", unreadable)
+    given = ["--reason", "r"] if command == "carry" else []
+    with pytest.raises((guard.Refused, ValueError)):
+        ran(command, "story-yours", *given)
+    assert len(outs) == 2
+    assert not outs[1].exists()
+    assert ledger.MARGINS.read_bytes() == rows
+    assert (margins.FILE.read_bytes() if margins.FILE.exists() else None) == file
+
+
+def test_a_carry_that_is_not_committed_leaves_the_margins_as_they_were(
+    carrying: list[tuple[str, list[str], Path]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = margins.FILE.read_bytes(), ledger.MARGINS.read_bytes()
+
+    def failing(*_: object, **__: object) -> str:
+        raise guard.Refused("checks failed")
+
+    monkeypatch.setattr(loop, "commit", failing)
+    monkeypatch.setattr(configs, "champion_sha256", lambda _: "8" * 64)
+    with pytest.raises(guard.Refused, match="checks failed"):
+        ran("carry", "story-yours", "--reason", "r")
+    assert (margins.FILE.read_bytes(), ledger.MARGINS.read_bytes()) == before
+    assert [out.exists() for _, _, out in carrying] == [True, False]
+
+
+def test_a_registration_is_told_of_the_ladders_and_the_carry_at_once(
+    sealed_store: dict[str, str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_margins(sealed_store)
+    for tier in ("dev", "validation"):
+        null_ladder("story-yours", tier)
+    monkeypatch.setattr(lock, "now", lambda: "new measures")
+    with pytest.raises(guard.Refused) as refused:
+        loop.refuse_unready("story-yours")
+    for command in ("loop carry story-yours", "loop null story-yours`", "--tier dev"):
+        assert command in str(refused.value)
+
+
+def test_a_past_config_is_found_by_what_it_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "tracks" / "story-yours"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(configs, "LOOP", tmp_path)
+    shas = {"champion.toml": "a", "a-retired.toml": "", "b.toml": "a", "c.toml": "c"}
+    for name in shas:
+        (folder / name).write_text("")
+
+    def does(path: Path) -> str:
+        if not shas[path.name]:
+            raise InvalidRequestError("that option is retired")
+        return shas[path.name]
+
+    monkeypatch.setattr(configs, "options_sha256", does)
+    assert configs.with_options("story-yours", "a") == folder / "b.toml"
+    with pytest.raises(guard.Refused, match="restore"):
+        configs.with_options("story-yours", "gone")
 
 
 def test_margins_that_are_not_committed_are_not_kept(

@@ -209,11 +209,13 @@ def refuse_unready(
     track: str, *, attempt: dict[str, Any] | None = None, overlap: float | None = None
 ) -> None:
     """Refuses what a verdict could not decide, before a registration or a look is spent."""
-    problems = []
+    outdated = margins.outdated(track)
+    problems = [outdated] if outdated else []
     ladders = {
         tier: ledger.pinned_ladder(attempt, tier) if attempt else ledger.ladder(track, tier)
         for tier in TIERS_WITH_A_LADDER
     }
+    every_fixed = {fixed.measure for fixed in verdict.RULES[track].fixed}
     for tier, rungs in ladders.items():
         null = f"`loop null {track}{'' if tier == 'validation' else f' --tier {tier}'}`"
         if rungs and ledger.ladder_measures(track, tier) != lock.now():
@@ -225,7 +227,7 @@ def refuse_unready(
                 track,
                 rungs,
                 tier=tier,
-                held=margins.held(track, tier),
+                held=every_fixed if outdated else margins.held(track, tier),
                 overlap=overlap,
                 dev=ladders["dev"],
             )
@@ -681,10 +683,58 @@ def cmd_reference(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_margins(args: argparse.Namespace) -> int:
-    """Measures a track's fixed margins, once. Validation's report is never kept."""
+def on_both_tiers(
+    track: str, given: list[Path], label: str
+) -> tuple[Path, dict[str, str], dict[str, dict[str, Any]]]:
+    """Runs past configs on dev and validation. Validation's report is never kept."""
     import summarize
 
+    name = f"{stamp()}-{label}.json.gz"
+    kept = guard.LOOP / "reports" / track / "dev" / name
+    unkept = STATE / "cache" / "margins" / name
+    files = {"dev": kept, "validation": unkept}
+    try:
+        for tier, out in files.items():
+            run_harness(track, tier, given, out)
+        hashes = {tier: file_sha256(path) for tier, path in files.items()}
+        reports = {tier: summarize.read_report(path) for tier, path in files.items()}
+    finally:
+        unkept.unlink(missing_ok=True)
+    return kept, hashes, reports
+
+
+def cmd_carry(args: argparse.Namespace) -> int:
+    """Takes a track's fixed margins over a change of measures."""
+    guard.require_branch()
+    track = args.track
+    refuse_open(track, "the fixed margins")
+    bad = ledger.verify_splits()
+    if bad:
+        raise Refused(f"the frozen splits changed ({bad}); no run until they are restored")
+    refuse_uncommitted("the margins are tied to a commit")
+    pair = margins.to_carry(track)
+    home, measured_on = current_home().name, margins.last(track, "snapshot")
+    if home != measured_on and not args.another_home:
+        raise Refused(
+            f"{track}'s margins were last measured on the copy {measured_on}, and this is {home}: "
+            "what its photos and ratings changed would be taken off the margins too, for good. "
+            "If that is meant, add --another-home"
+        )
+    always_run = configs.champion_sha256(track)
+    given = [configs.with_options(track, c) for c in (pair.past, pair.then) if c != always_run]
+    kept, hashes, reports = on_both_tiers(track, given, "carry")
+    with unwritten_if_refused(ledger.MARGINS, undo=margins.undo()):
+        margins.carry(track, reports, hashes, trees=trees(), reason=args.reason)
+        commit(
+            [rel(kept), rel(ledger.MARGINS)],
+            f"Loop: {track} margins carried to the measures as they are",
+        )
+    say(f"{track}'s fixed margins are carried: {margins.SAVE} before anything reads them")
+    return 0
+
+
+def cmd_margins(args: argparse.Namespace) -> int:
+    """Measures a track's fixed margins, once."""
     guard.require_branch()
     track = args.track
     reference = margins.reference(track)
@@ -698,20 +748,10 @@ def cmd_margins(args: argparse.Namespace) -> int:
             "the code, the configs or the measures changed since the reference was made: run "
             f"`loop reference {track}` again"
         )
-    name = f"{stamp()}-margins.json.gz"
-    kept = guard.LOOP / "reports" / track / "dev" / name
-    unkept = STATE / "cache" / "margins" / name
     config = guard.track_config(track, reference["reference"]["path"])
-    try:
-        for tier, out in (("dev", kept), ("validation", unkept)):
-            run_harness(track, tier, [config], out)
-        files = {"dev": kept, "validation": unkept}
-        hashes = {tier: file_sha256(path) for tier, path in files.items()}
-        reports = {tier: summarize.read_report(path) for tier, path in files.items()}
-    finally:
-        unkept.unlink(missing_ok=True)
+    kept, hashes, reports = on_both_tiers(track, [config], "margins")
     with unwritten_if_refused(ledger.MARGINS, undo=margins.undo()):
-        margins.write(track, reports, hashes)
+        margins.write(track, reports, hashes, trees=trees())
         commit([rel(kept), rel(ledger.MARGINS)], f"Loop: {track} margins written")
     say(f"{track}'s fixed margins are written: {margins.SAVE} before anything reads them")
     return 0
@@ -1241,6 +1281,11 @@ def parser() -> argparse.ArgumentParser:
     mg = sub.add_parser("margins")
     mg.add_argument("track", choices=guard.TRACKS)
     mg.set_defaults(func=cmd_margins)
+    cy = sub.add_parser("carry")
+    cy.add_argument("track", choices=guard.TRACKS)
+    cy.add_argument("--reason", required=True)
+    cy.add_argument("--another-home", action="store_true")
+    cy.set_defaults(func=cmd_carry)
     de = sub.add_parser("decide")
     de.add_argument("attempt")
     de.add_argument("--quick-result", required=True)

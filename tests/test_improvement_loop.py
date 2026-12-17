@@ -5,11 +5,13 @@ import hashlib
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from calico.errors import InvalidRequestError
 from tests import factories as f
 
 TOOLS = Path(__file__).resolve().parents[1] / "claude" / "improvement-loop" / "tools"
@@ -2454,12 +2456,13 @@ def as_config(tmp_path: Path, body: str, name: str = "c.toml") -> Path:
 def test_a_configs_hash_is_of_what_it_does_not_of_how_it_is_written(tmp_path: Path) -> None:
     plain = as_config(tmp_path, 'name = "a"\n[options]\n[taste]\nl2 = 1000.0\n')
     same = configs.options_sha256(plain)
-    diversity = json.dumps(configs.canonical_of(plain)["options"]["diversity"])
+    diversity = json.dumps(configs.recorded()["best"]["diversity"])
     for body in (
         'name = "b"\n\n\n[options]\n\n[taste]\nl2   =   1000\n',
         f'name = "a"\n[options]\ndiversity = {diversity}\n[taste]\nl2 = 1000.0\n',
         'name = "a"\n[options]\n',
         'name = "a"\n[taste]\nkeep = 1.0\n',
+        'name = "a"\n[taste]\nkeep_seed = 1\nkeep_by = "place"\n',
     ):
         assert configs.options_sha256(as_config(tmp_path, body, "d.toml")) == same
     for body in (
@@ -2473,6 +2476,97 @@ def test_a_configs_hash_is_of_what_it_does_not_of_how_it_is_written(tmp_path: Pa
 def test_an_unknown_taste_setting_is_refused_not_hashed_away(tmp_path: Path) -> None:
     with pytest.raises(guard.Refused, match="ltwo"):
         configs.options_sha256(as_config(tmp_path, 'name = "a"\n[taste]\nltwo = 3.0\n'))
+
+
+def test_a_taste_setting_counts_only_where_a_taste_is_fitted() -> None:
+    general = {"track": "strongest-general", "task": "best", "template": "general"}
+    assert configs.sha256_of({**general, "taste": {"l2": 3.0}}) == configs.sha256_of(general)
+    yours_ = {**general, "template": "yours"}
+    assert configs.sha256_of({**yours_, "taste": {"l2": 3.0}}) != configs.sha256_of(yours_)
+    halved = {**yours_, "taste": {"keep": 0.5}}
+    reseeded = {**yours_, "taste": {"keep": 0.5, "keep_seed": 1}}
+    assert configs.sha256_of(halved) != configs.sha256_of(reseeded)
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [("[null]\nsigma = 0.5\nseed = 1\n", "null"), ("[tastes]\nl2 = 3.0\n", "tastes")],
+)
+def test_a_tracks_config_holds_nothing_its_hash_does_not(
+    tmp_path: Path, body: str, says: str
+) -> None:
+    """A jittered model may not be scored in place of the candidate that was registered."""
+    path = as_config(tmp_path, f'name = "a"\n{body}')
+    with pytest.raises(guard.Refused, match=says):
+        configs.options_sha256(path)
+
+
+def test_a_null_does_not_have_the_hash_of_what_it_jitters() -> None:
+    raw = {"track": TRACK, "task": "best", "template": "yours", "null": {}}
+    jittered = {**raw, "null": {"sigma": 0.5, "seed": 1}}
+    assert configs.sha256_of(raw) != configs.sha256_of(jittered)
+
+
+def test_an_options_default_is_recorded_when_it_is_new_and_hashed_when_it_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = configs.recorded()
+    plain = {"track": TRACK, "task": "best", "template": "yours"}
+    before = configs.sha256_of(plain)
+    file = tmp_path / "option-defaults.json"
+    monkeypatch.setattr(configs, "OPTION_DEFAULTS", file)
+    file.write_text(json.dumps({**known, "best": {**known["best"], "gone_since": 1}}))
+    assert configs.sha256_of(plain) == before
+    was = {**known["best"], "diversity": known["best"]["diversity"] + 0.1}
+    file.write_text(json.dumps({**known, "best": was}))
+    assert configs.sha256_of(plain) != before
+    fewer = {k: v for k, v in known["best"].items() if k != "diversity"}
+    file.write_text(json.dumps({**known, "best": fewer}))
+    with pytest.raises(guard.Refused, match=r"diversity.*option-defaults\.json"):
+        configs.sha256_of(plain)
+
+
+def test_every_option_of_the_loops_tasks_has_its_default_on_record() -> None:
+    for task in configs.recorded():
+        configs.canonical({"track": TRACK, "task": task, "template": "yours"})
+    tasks = {tomllib.loads(configs.champion(t).read_text())["task"] for t in guard.TRACKS}
+    assert tasks == set(configs.recorded())
+
+
+def test_a_recorded_default_is_added_to_and_never_rewritten() -> None:
+    before = json.dumps({"best": {"a": 1}})
+    configs.refuse_rewritten("", before)
+    configs.refuse_rewritten(before, json.dumps({"best": {"a": 1, "b": 2}, "other": {"c": 3}}))
+    rewritten: tuple[dict[str, Any], ...] = ({"best": {"a": 2}}, {"best": {}}, {})
+    for after in rewritten:
+        with pytest.raises(guard.Refused, match=r"best\.a"):
+            configs.refuse_rewritten(before, json.dumps(after))
+
+
+def test_an_option_is_recorded_with_the_default_it_has() -> None:
+    known = configs.recorded()
+    fewer = {k: v for k, v in known["best"].items() if k != "diversity"}
+    before = json.dumps({**known, "best": fewer})
+    configs.refuse_misrecorded(before, json.dumps(known))
+    wrong = {**known, "best": {**known["best"], "diversity": 0.9}}
+    with pytest.raises(guard.Refused, match=r"best\.diversity.*0\.3"):
+        configs.refuse_misrecorded(before, json.dumps(wrong))
+    configs.refuse_misrecorded(json.dumps(wrong), json.dumps(wrong))
+
+
+def test_a_commit_may_not_rewrite_a_recorded_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "claude/improvement-loop/tools/option-defaults.json"
+    refusing_commit_setup(tmp_path, monkeypatch, path)
+    held = '{"best": {"a": 1}}'
+    monkeypatch.setattr(loop, "git", lambda *args, **_: held if args[0] == "show" else "")
+    monkeypatch.setattr(loop, "REPO", tmp_path)
+    monkeypatch.setattr(configs, "OPTION_DEFAULTS", tmp_path / path)
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_text('{"best": {"a": 2}}')
+    with pytest.raises(guard.Refused, match=r"best\.a"):
+        loop.commit([path], "Loop: an option")
 
 
 @pytest.mark.parametrize("track", guard.TRACKS)
@@ -2516,7 +2610,15 @@ def test_a_pinned_ladder_is_read_after_a_newer_one_is_written(books: Path) -> No
 
 
 def looked(attempt: str) -> None:
-    ledger.log_look({"track": TRACK, "tier": "validation", "attempt": attempt})
+    ledger.log_look(
+        {
+            "track": TRACK,
+            "tier": "validation",
+            "attempt": attempt,
+            "configs": [CANDIDATE],
+            "report": "r.json.gz",
+        }
+    )
 
 
 def test_only_the_owners_void_closes_a_looked_at_attempt_by_hand(books: Path) -> None:
@@ -2544,7 +2646,13 @@ def test_a_void_that_cannot_be_read_is_refused(books: Path) -> None:
 
 def quick_row(attempt: str, **over: Any) -> None:
     row = {"track": TRACK, "tier": "dev", "kind": "quick", "attempt": attempt, "overlap": 0.6}
-    ledger.log_look({**row, "reading": {"checks": []}, **over})
+    said = {
+        "src": "t1",
+        "report": dev_path(TRACK),
+        "report_sha256": "r",
+        "reading": {"checks": []},
+    }
+    ledger.log_look({**row, **said, **over})
 
 
 def test_a_dev_reading_is_neither_a_look_nor_budget(books: Path) -> None:
@@ -2558,21 +2666,22 @@ def test_a_dev_reading_is_neither_a_look_nor_budget(books: Path) -> None:
 
 def test_the_first_dev_reading_of_a_candidate_carries_over(books: Path) -> None:
     first = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
-    assert ledger.quick_of(first["id"]) is None
+    assert ledger.quick_of(first["id"], "t1") is None
     quick_row(first["id"], overlap=0.61)
     quick_row(first["id"], overlap=0.7)
     ledger.record(
         by_hand(first["id"], decision="not-built", built=False), head="h", registered_in="r"
     )
     again = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
-    found = ledger.quick_of(again["id"])
+    found = ledger.quick_of(again["id"], "t1")
     assert found is not None
     assert (found["attempt"], found["overlap"]) == (first["id"], 0.61)
     for key in ("candidate", "champion", "measures"):
         changed = {"path": CANDIDATE, "options_sha256": "9"} if key == "candidate" else "9"
         pins = {**PINS, key: changed}
         other = ledger.register(registration(), review=RECORD, pins=pins, head="abc")
-        assert ledger.quick_of(other["id"]) is None
+        assert ledger.quick_of(other["id"], "t1") is None
+    assert ledger.quick_of(again["id"], "newer code") is None
 
 
 @pytest.mark.parametrize(
@@ -2597,6 +2706,30 @@ def test_no_hand_writes_a_ladder_the_budget_or_the_epoch(
     with pytest.raises(guard.Refused, match=name):
         ran("bars", str(rows), "--reason", "r")
     assert (ledger.read(ledger.BARS), running) == ([], [])
+
+
+def test_a_null_ladder_says_which_code_it_was_made_with(
+    bench: Bench,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A change behind an option leaves a ladder good, so it is told of and not refused."""
+    out = tmp_path / "n.json"
+    out.write_text("{}")
+    monkeypatch.setattr(loop, "look", lambda *_, **__: out)
+    monkeypatch.setattr(summarize, "ladder", lambda _: whole_ladder(TRACK))
+    for more in ((), ("--tier", "dev")):
+        ran("null", TRACK, *more)
+    assert ledger.bars()[TRACK]["ladder_src"] == ledger.bars()[TRACK]["dev_ladder_src"] == "t1"
+    with pytest.raises(guard.Refused, match="not set by hand"):
+        ran("bar", TRACK, "ladder_src", "t1", "--reason", "r")
+    capsys.readouterr()
+    loop.refuse_unready(TRACK)
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(loop, "src_tree", lambda _: "t2")
+    loop.refuse_unready(TRACK)
+    assert "src/ has changed since" in capsys.readouterr().out
 
 
 def test_no_null_run_or_bar_while_the_track_has_an_open_attempt(
@@ -2639,6 +2772,23 @@ def test_the_data_behind_the_measures_is_part_of_their_digest(
     (frozen / "places.json").write_text("{ }")
     seen.add(lock.data_digest())
     assert len(seen) == 6
+
+
+def test_no_look_alikes_are_written_while_an_attempt_is_open(
+    books: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writing them changes the measures an open attempt was registered with."""
+
+    def opened() -> Any:
+        raise AssertionError("the catalogue was opened")
+
+    monkeypatch.setattr("catalogue.engine", opened)
+    open_ = ledger.register(registration(), review=RECORD, pins=PINS, head="abc")
+    with pytest.raises(guard.Refused, match=open_["id"]):
+        splits.late()
+    ledger.record(by_hand(open_["id"]), head="h", registered_in="r")
+    with pytest.raises(AssertionError, match="the catalogue was opened"):
+        splits.late()
 
 
 def test_the_measures_lock_reads_the_tools_as_they_stand(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2914,6 +3064,14 @@ def null_ladder(track: str, tier: str, rungs: list[dict[str, Any]] | None = None
         ledger.bar({"track": track, "name": name, "value": value, "reason": "r"})
 
 
+def dev_path(track: str) -> str:
+    return f"claude/improvement-loop/reports/{track}/dev/r.json.gz"
+
+
+def source_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
 @dataclasses.dataclass
 class Bench:
     """A track whose ladders are ready, with one report on the table."""
@@ -2927,8 +3085,8 @@ class Bench:
         pins = loop.pins(row["track"], row["candidate"])
         return str(ledger.register(row, review=RECORD, pins=pins, head="abc")["id"])
 
-    def quick(self, *more: str) -> int:
-        return ran("quick", "r.json.gz", "--candidate", "c", *more)
+    def quick(self, *more: str, report: str = "") -> int:
+        return ran("quick", report or dev_path(self.report["track"]), "--candidate", "c", *more)
 
 
 @pytest.fixture
@@ -2942,7 +3100,10 @@ def bench(
     monkeypatch.setattr(lock, "rules_now", lambda track: f"rules of {track}")
     for tier in ("dev", "validation"):
         null_ladder(TRACK, tier)
-    (tmp_path / "r.json.gz").write_bytes(b"a report")
+    monkeypatch.setattr(loop, "src_tree", lambda head: RECORD["trees"]["src/"] if head else "?")
+    for place in ("r.json.gz", dev_path(TRACK), dev_path("story-yours")):
+        (tmp_path / place).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / place).write_bytes(b"a report")
     made = Bench(
         running,
         {
@@ -2950,9 +3111,16 @@ def bench(
             "tier": "dev",
             "champion": "y0",
             "configs": {
-                "y0": {"options_sha256": configs.champion_sha256(TRACK)},
-                "c": {"options_sha256": configs.options_sha256(guard.REPO / CANDIDATE)},
+                "y0": {
+                    "options_sha256": configs.champion_sha256(TRACK),
+                    "sha": source_of(configs.champion(TRACK)),
+                },
+                "c": {
+                    "options_sha256": configs.options_sha256(guard.REPO / CANDIDATE),
+                    "sha": source_of(guard.REPO / CANDIDATE),
+                },
             },
+            "quick": False,
             "measures": "m",
             "dirty": "",
             "head": "abc",
@@ -3050,26 +3218,94 @@ def test_a_candidate_is_looked_at_once_against_a_champion(
     loop.refuse_looked_at(TRACK, {**pins, "candidate": other})
 
 
-def test_a_look_from_before_the_pins_counts_by_its_report(
-    bench: Bench, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def look_before_the_pins() -> None:
     ledger.append(ledger.REGISTRATIONS, {"id": "old-001", "track": TRACK})
-    ledger.log_look(
-        {
-            "track": TRACK,
-            "tier": "validation",
-            "attempt": "old-001",
-            "configs": [CANDIDATE],
-            "report": "r.json.gz",
-        }
-    )
-    source = hashlib.sha256(configs.champion(TRACK).read_bytes()).hexdigest()[:12]
-    bench.report["configs"] = {"y0": {"sha": source}, "c": {"sha": "x"}}
+    looked("old-001")
+
+
+def test_a_look_from_before_the_pins_counts_by_its_report(bench: Bench) -> None:
+    look_before_the_pins()
     pins = loop.pins(TRACK, CANDIDATE)
     with pytest.raises(guard.Refused, match="old-001"):
         loop.refuse_looked_at(TRACK, pins)
-    bench.report["configs"]["y0"]["sha"] = "an earlier champion"
+    loop.refuse_looked_at(TRACK, {**pins, "champion": "another"})
+
+
+def test_a_past_look_counts_after_its_files_were_edited(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report names each file by its bytes, so they are found in the file's history."""
+    old = {
+        "champion.toml": configs.champion(TRACK).read_text() + "# a note since removed\n",
+        "l2-300.toml": (guard.REPO / CANDIDATE).read_text() + "# another\n",
+    }
+    for name, text in zip(("y0", "c"), old.values(), strict=True):
+        bench.report["configs"][name]["sha"] = hashlib.sha256(text.encode()).hexdigest()[:12]
+
+    def history(*args: str, **_: object) -> str:
+        return "c1\nc2\n" if args[0] == "log" else old[args[1].rsplit("/", 1)[1]]
+
+    look_before_the_pins()
+    pins = loop.pins(TRACK, CANDIDATE)
+    monkeypatch.setattr(configs, "git", history)
+    with pytest.raises(guard.Refused, match="old-001"):
+        loop.refuse_looked_at(TRACK, pins)
+    monkeypatch.setattr(configs, "git", lambda *_, **__: "")
+    with pytest.raises(guard.Refused, match=r"old-001.*cannot be found"):
+        loop.refuse_looked_at(TRACK, pins)
+
+
+def test_a_past_look_counts_whatever_its_hash_was_then(bench: Bench) -> None:
+    attempt = bench.attempt()
+    looked(attempt)
+    rows = ledger.read(ledger.REGISTRATIONS)
+    rows[0]["candidate"]["options_sha256"] = rows[0]["champion"] = "hashed another way"
+    ledger.REGISTRATIONS.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(guard.Refused, match=attempt):
+        loop.refuse_looked_at(TRACK, loop.pins(TRACK, CANDIDATE))
+
+
+def test_a_past_look_whose_options_are_retired_is_of_another_candidate(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    look_before_the_pins()
+    pins = loop.pins(TRACK, CANDIDATE)
+
+    def retired(_: object) -> str:
+        raise InvalidRequestError("no longer a task option")
+
+    monkeypatch.setattr(configs, "sha256_of", retired)
     loop.refuse_looked_at(TRACK, pins)
+
+
+def refer_to(path: str, track: str = TRACK) -> None:
+    row = {"path": path, "options_sha256": configs.options_sha256(guard.REPO / path)}
+    ledger.append(ledger.MARGINS, {"track": track, "kind": "reference", "reference": row})
+
+
+def test_the_margins_reference_is_never_a_candidate(bench: Bench) -> None:
+    """Its look report would show what the margins were measured from."""
+    attempt = bench.attempt()
+    quick_row(attempt)
+    loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    refer_to(CANDIDATE)
+    for ask in (
+        lambda: loop.pins(TRACK, CANDIDATE),
+        lambda: loop.refuse_unpinned(TRACK, attempt, [CANDIDATE]),
+    ):
+        with pytest.raises(guard.Refused, match="reference"):
+            ask()
+    loop.pins(TRACK, CANDIDATE.replace("l2-300", "dino"))
+
+
+def test_a_reference_that_does_what_the_champion_does_is_refused(
+    running: list[tuple[list[str], str]],
+) -> None:
+    """Its margins would all be 0."""
+    same = "claude/improvement-loop/tracks/story-yours/sw25.toml"
+    with pytest.raises(guard.Refused, match="as the champion does"):
+        ran("reference", "story-yours", "--config", same, "--reason", "r")
+    assert ledger.read(ledger.MARGINS) == []
 
 
 def test_a_quick_reading_without_an_attempt_logs_nothing(
@@ -3109,6 +3345,100 @@ def test_a_quick_reading_needs_todays_champion_and_dev_ladder(
         bench.quick()
 
 
+def test_a_quick_reading_needs_a_dev_ladder_of_todays_champion(bench: Bench) -> None:
+    ledger.bar({"track": TRACK, "name": "dev_ladder_champion", "value": "old", "reason": "r"})
+    with pytest.raises(guard.Refused, match=r"another champion.*--tier dev"):
+        bench.quick()
+
+
+def test_a_reading_covers_the_pools_its_ladder_does(bench: Bench) -> None:
+    """The harness's --quick leaves out a pool that the null ladders hold."""
+    attempt = bench.attempt()
+    bench.report["quick"] = True
+    for more in ((), ("--attempt", attempt)):
+        with pytest.raises(guard.Refused, match="without --quick"):
+            bench.quick(*more)
+    assert ledger.read(ledger.LOOKS) == []
+
+
+def test_an_attempts_reading_names_its_report_by_its_place_in_the_repository(
+    bench: Bench, tmp_path: Path
+) -> None:
+    """The harness prints the whole path, which would leave the report out of the commit."""
+    attempt = bench.attempt()
+    with pytest.raises(guard.Refused, match=f"reports/{TRACK}/dev"):
+        bench.quick("--attempt", attempt, report="r.json.gz")
+    with pytest.raises(guard.Refused, match=f"reports/{TRACK}/dev"):
+        bench.quick("--attempt", attempt, report=dev_path("story-yours"))
+    bench.quick("--attempt", attempt, report=str(tmp_path / dev_path(TRACK)))
+    (row,) = ledger.read(ledger.LOOKS)
+    assert row["report"] == dev_path(TRACK)
+    assert bench.said[0][0] == [dev_path(TRACK), "looks.jsonl"]
+
+
+def test_an_attempts_reading_is_of_the_code_its_look_runs(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = bench.attempt()
+    trees = {"abc": "t1", "HEAD": "t1"}
+    monkeypatch.setattr(loop, "src_tree", lambda commit: trees[commit])
+    trees["abc"] = "older"
+    with pytest.raises(guard.Refused, match="other code"):
+        bench.quick("--attempt", attempt)
+    trees["abc"] = "t1"
+    bench.quick("--attempt", attempt)
+    loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    trees |= {"abc": "newer", "HEAD": "newer"}
+    with pytest.raises(guard.Refused, match="no dev reading of the code as it stands"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    bench.quick("--attempt", attempt)
+    loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    with pytest.raises(guard.Refused, match="the first reading binds"):
+        bench.quick("--attempt", attempt)
+
+
+def test_a_verdict_takes_the_dev_reading_of_the_code_that_looked(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt, report_sha256="older", src="t0")
+    quick_row(attempt, report_sha256="looked", src="t1")
+    seen(bench, attempt)
+    monkeypatch.setattr(loop, "src_tree", lambda commit: {"look": "t1"}.get(commit, "t2"))
+    decide(attempt)
+    (row,) = ledger.read(ledger.LEDGER)
+    assert row["validation"]["dev_reading"]["report_sha256"] == "looked"
+
+
+def test_a_reading_that_cannot_be_committed_is_not_logged(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = bench.attempt()
+
+    def failing(*_: object, **__: object) -> str:
+        raise guard.Refused("checks failed")
+
+    monkeypatch.setattr(loop, "commit", failing)
+    with pytest.raises(guard.Refused, match="checks failed"):
+        bench.quick("--attempt", attempt)
+    assert ledger.read(ledger.LOOKS) == []
+
+
+def test_a_voided_attempt_neither_reads_nor_looks(bench: Bench) -> None:
+    attempt = bench.attempt()
+    ledger.VOIDS.write_text(f"{attempt}\tthe rule crashed\n")
+    with pytest.raises(guard.Refused, match="voided"):
+        bench.quick("--attempt", attempt)
+    with pytest.raises(guard.Refused, match="voided"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+
+
+def test_an_attempt_from_before_the_pins_is_registered_again(bench: Bench) -> None:
+    ledger.append(ledger.REGISTRATIONS, {"id": "old-001", "track": TRACK})
+    with pytest.raises(guard.Refused, match="register it again"):
+        loop.refuse_unpinned(TRACK, "old-001", [CANDIDATE])
+
+
 def test_a_quick_reading_outside_the_ladder_is_refused(bench: Bench) -> None:
     attempt = bench.attempt()
     bench.paired["overlap"] = 0.1
@@ -3124,11 +3454,12 @@ def test_the_first_reading_of_an_attempt_is_logged_and_binds(bench: Bench) -> No
     assert bench.quick("--attempt", attempt) == 0
     (row,) = ledger.read(ledger.LOOKS)
     assert (row["kind"], row["tier"], row["attempt"]) == ("quick", "dev", attempt)
-    assert row["report"] == "r.json.gz"
+    assert row["report"] == dev_path(TRACK)
+    assert row["src"] == RECORD["trees"]["src/"]
     assert row["report_sha256"] == hashlib.sha256(b"a report").hexdigest()
     assert row["overlap"] == 0.6
     assert check(row["reading"], "not worse", "precision")["line"] == 0.005
-    assert bench.said == [(["r.json.gz", "looks.jsonl"], f"Loop: {attempt} dev reading")]
+    assert bench.said == [([dev_path(TRACK), "looks.jsonl"], f"Loop: {attempt} dev reading")]
     with pytest.raises(guard.Refused, match="the first reading binds"):
         bench.quick("--attempt", attempt)
 
@@ -3164,6 +3495,32 @@ def test_a_look_takes_the_registered_candidate_after_its_dev_reading(bench: Benc
     other = CANDIDATE.replace("l2-300", "dino")
     with pytest.raises(guard.Refused, match="not the candidate"):
         loop.refuse_unpinned(TRACK, attempt, [other])
+
+
+def test_a_track_gives_one_verdict_before_its_next_look(bench: Bench) -> None:
+    """A pass moves the champion and the margins under every other attempt."""
+    first = bench.attempt()
+    second = bench.attempt(candidate=CANDIDATE.replace("l2-300", "dino"))
+    for attempt in (first, second):
+        quick_row(attempt)
+    looked(first)
+    given = [CANDIDATE.replace("l2-300", "dino")]
+    with pytest.raises(guard.Refused, match=f"loop decide {first}"):
+        loop.refuse_unpinned(TRACK, second, given)
+    ledger.record(outcome(first, decision="fail"), head="h", registered_in="r", decided=True)
+    loop.refuse_unpinned(TRACK, second, given)
+
+
+def test_a_fixed_guard_that_failed_on_dev_stops_the_look(bench: Bench) -> None:
+    attempt = bench.attempt()
+    broken = {"check": "fixed", "measure": "siglip", "gain": -0.05, "ok": False}
+    missed = {"check": "not worse", "measure": "precision", "gain": -0.05, "ok": False}
+    quick_row(attempt, reading={"checks": [missed, broken]})
+    with pytest.raises(guard.Refused, match=r"siglip.*loop record"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    other = bench.attempt(candidate=CANDIDATE.replace("l2-300", "dino"))
+    quick_row(other, reading={"checks": [missed]})
+    loop.refuse_unpinned(TRACK, other, [CANDIDATE.replace("l2-300", "dino")])
 
 
 def test_a_look_that_could_fall_outside_the_ladder_is_refused(bench: Bench) -> None:
@@ -3221,6 +3578,7 @@ def seen(bench: Bench, attempt: str) -> None:
             "track": bench.report["track"],
             "tier": "validation",
             "attempt": attempt,
+            "head": "look",
             "report": "r.json.gz",
             "report_sha256": hashlib.sha256(b"a report").hexdigest(),
         }
@@ -3244,6 +3602,8 @@ def test_a_verdict_reads_the_pinned_ladder_and_the_registered_lines(bench: Bench
     (row,) = ledger.read(ledger.LEDGER)
     assert row["decision"] == "pass"
     assert row["validation"]["rungs"] == [{"sigma": 0.5, "overlap": 0.6}]
+    reading_ = {"attempt": attempt, "report": dev_path(TRACK), "report_sha256": "r"}
+    assert row["validation"]["dev_reading"] == reading_
     assert check(row["guardrails"], "not worse", "precision")["line"] == 0.005
     assert bench.said[-1] == (["ledger.jsonl"], f"Loop: {attempt} pass")
 
@@ -3379,7 +3739,7 @@ def test_the_margins_are_measured_once_from_a_committed_reference(
     ran("reference", "story-yours", "--config", SY1, "--reason", "the change it made")
     assert running[-1] == (["margins.jsonl"], "Loop: story-yours margins' reference")
     monkeypatch.setattr(loop, "trees", lambda: {"src/": "moved"})
-    with pytest.raises(guard.Refused, match="since the reference"):
+    with pytest.raises(guard.Refused, match=r"since the reference.*loop reference"):
         ran("margins", "story-yours")
     monkeypatch.setattr(loop, "trees", lambda: TREES)
     assert ran_on == []
@@ -3396,7 +3756,53 @@ def test_the_margins_are_measured_once_from_a_committed_reference(
         ran("margins", "story-yours")
 
 
+def test_margins_that_are_not_committed_are_not_kept(
+    running: list[tuple[list[str], str]],
+    sealed_store: dict[str, str | None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(guard, "require_branch", lambda: None)
+    monkeypatch.setattr(ledger, "verify_splits", list)
+    monkeypatch.setattr(loop, "STATE", tmp_path / ".loop")
+    monkeypatch.setattr(guard, "LOOP", tmp_path / "claude" / "improvement-loop")
+    monkeypatch.setattr(guard, "track_config", lambda _, path: REPO_ROOT / path)
+    monkeypatch.setattr(lock, "now", lambda: "m")
+    written: list[Path] = []
+
+    def harness(_track: str, tier: str, _given: list[Path], out: Path) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(tier)
+        written.append(out)
+
+    def failing(*_: object, **__: object) -> str:
+        raise guard.Refused("checks failed")
+
+    monkeypatch.setattr(loop, "run_harness", harness)
+    monkeypatch.setattr(
+        summarize, "read_report", lambda path: margins_report(path.read_text(), -0.01, 0.0)
+    )
+    ran("reference", "story-yours", "--config", SY1, "--reason", "r")
+    before = ledger.MARGINS.read_bytes()
+    monkeypatch.setattr(loop, "commit", failing)
+    with pytest.raises(guard.Refused, match="checks failed"):
+        ran("margins", "story-yours")
+    assert not margins.FILE.exists()
+    assert ledger.MARGINS.read_bytes() == before
+    assert [p.exists() for p in written] == [True, False]
+
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_the_tools_hash_covers_the_recorded_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guard, "LOOP", tmp_path)
+    (tmp_path / "tools").mkdir()
+    before = loop.tools_sha256()
+    (tmp_path / "tools" / "option-defaults.json").write_text("{}")
+    assert loop.tools_sha256() != before
 
 
 def test_a_harness_run_knows_the_measures_it_runs_by(

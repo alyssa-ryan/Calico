@@ -13,7 +13,9 @@ from typing import Any
 
 import catalogue
 import labels
+import ledger
 import numpy as np
+from guard import TRACKS, Refused
 
 SEED = 20261113
 DRAW = {"large": 0.6, "small": 0.2, "locked": 0.2}
@@ -154,6 +156,9 @@ def write_late(frozen: Path, cat: catalogue.Catalogue, found: set[str], day: str
 def late() -> dict[str, Any]:
     import harness
 
+    open_ = [a for track in TRACKS for a in ledger.open_attempts(track)]
+    if open_:
+        raise Refused(f"new look-alikes change the measures of {open_}: close them first")
     eng = catalogue.engine()
     cat = catalogue.load(eng)
     lab = labels.load(eng)

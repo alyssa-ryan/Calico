@@ -1,0 +1,45 @@
+{
+ "best": {
+  "aesthetic_weight": 0.8,
+  "burst_similarity": 0.9,
+  "burst_window_seconds": 120.0,
+  "diversity": 0.3,
+  "diversity_reach": 3.0,
+  "kind": null,
+  "marker_probability": 0.8,
+  "min_kind_probability": 0.4,
+  "one_per_view": true,
+  "quality_weight": 0.2,
+  "view_share": 0.17,
+  "view_similarity": 0.82
+ },
+ "triptych": {
+  "anchor_by": "strength",
+  "anchor_kinds": [],
+  "anchors_tried": null,
+  "burst_similarity": 0.9,
+  "burst_window_seconds": 120.0,
+  "candidates": 1000,
+  "companions": 25,
+  "connect_by": "average",
+  "connections": [
+   "theme",
+   "place_type",
+   "mood",
+   "color"
+  ],
+  "distinct_from": 0.8,
+  "distinct_until": 0.95,
+  "distinct_weight": 0.15,
+  "distinct_within": 600.0,
+  "max_similarity": 0.95,
+  "max_uses": 1,
+  "same_space": 0.75,
+  "spend_alike": 0.0,
+  "strength_weight": 0.4,
+  "tell_by": "pairs",
+  "too_alike": 0.7,
+  "variety_by": "likeness",
+  "variety_weight": 0.25
+ }
+}

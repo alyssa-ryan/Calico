@@ -72,7 +72,7 @@ class Config:
 
 
 def load_config(path: Path) -> Config:
-    raw = tomllib.loads(path.read_text())
+    raw = track_configs.parsed(path.read_text(), path.name)
     return Config(
         track=raw["track"],
         name=raw["name"],
@@ -80,7 +80,6 @@ def load_config(path: Path) -> Config:
         template=raw["template"],
         options=raw.get("options", {}),
         taste=raw.get("taste", {}),
-        null=raw.get("null", {}),
         models=raw.get("models", {}),
         source=hashlib.sha256(path.read_bytes()).hexdigest()[:12],
     )

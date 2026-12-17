@@ -236,9 +236,9 @@ def look_of(attempt: str) -> dict[str, Any]:
     return mine[-1]
 
 
-def quick_of(attempt: str) -> dict[str, Any] | None:
+def quick_of(attempt: str, src: str) -> dict[str, Any] | None:
     """The dev reading that binds an attempt: the first logged for its candidate against its
-    champion by its measures, whichever attempt logged it."""
+    champion by its measures, on this code, whichever attempt logged it."""
     mine = registration(attempt)
     same = {
         r["id"]
@@ -249,8 +249,17 @@ def quick_of(attempt: str) -> dict[str, Any] | None:
         and r.get("candidate", {}).get("options_sha256") == mine["candidate"]["options_sha256"]
     }
     return next(
-        (r for r in read(LOOKS) if r.get("kind") == "quick" and r.get("attempt") in same), None
+        (
+            r
+            for r in read(LOOKS)
+            if r.get("kind") == "quick" and r.get("attempt") in same and r.get("src") == src
+        ),
+        None,
     )
+
+
+def references(track: str) -> list[dict[str, Any]]:
+    return [r["reference"] for r in read(MARGINS) if r["track"] == track and "reference" in r]
 
 
 def margins_mark(track: str) -> str | None:
@@ -260,6 +269,7 @@ def margins_mark(track: str) -> str | None:
 
 
 LADDERS = {"validation": "ladder", "dev": "dev_ladder"}
+LADDER_PARTS = ("_measures", "_champion", "_src")
 
 
 def ladder_name(tier: str) -> str:
@@ -281,6 +291,11 @@ def ladder_measures(track: str, tier: str = "validation") -> str | None:
 
 def ladder_champion(track: str, tier: str = "validation") -> str | None:
     value = bars()[track].get(f"{ladder_name(tier)}_champion")
+    return None if value is None else str(value)
+
+
+def ladder_src(track: str, tier: str = "validation") -> str | None:
+    value = bars()[track].get(f"{ladder_name(tier)}_src")
     return None if value is None else str(value)
 
 
@@ -309,7 +324,7 @@ def pinned_ladder(attempt: dict[str, Any], tier: str) -> list[dict[str, Any]]:
 
 
 NOT_BY_HAND = (
-    *(f"{name}{part}" for name in LADDERS.values() for part in ("", "_measures", "_champion")),
+    *(f"{name}{part}" for name in LADDERS.values() for part in ("", *LADDER_PARTS)),
     "validation_looks",
     "validation_epoch",
 )

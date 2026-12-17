@@ -610,6 +610,16 @@ def test_a_report_says_what_each_config_does_and_which_measures_read_it(
     assert report["measures"] == "m1"
 
 
+def test_a_config_file_may_not_carry_a_null(tmp_path: Path) -> None:
+    body = 'track = "strongest-yours"\nname = "a"\ntask = "best"\ntemplate = "yours"\n'
+    path = tmp_path / "a.toml"
+    path.write_text(body)
+    assert harness.load_config(path).null == {}
+    path.write_text(body + "[null]\nsigma = 0.5\nseed = 1\n")
+    with pytest.raises(SystemExit, match="null"):
+        harness.load_config(path)
+
+
 def test_a_null_keeps_no_scores_in_a_dev_report(world: harness.World) -> None:
     nulls = harness.null_configs(YOURS, [1.0], 1)
     report = harness.evaluate(world, TRACK, [YOURS, *nulls], "dev")

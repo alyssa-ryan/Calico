@@ -130,7 +130,7 @@ def trees() -> dict[str, str]:
 def tools_sha256() -> str:
     digest = hashlib.sha256()
     tools = guard.LOOP / "tools"
-    for f in sorted([*tools.glob("*.py"), *tools.glob("*.toml")]):
+    for f in sorted(p for kind in ("py", "toml", "json") for p in tools.glob(f"*.{kind}")):
         digest.update(f.name.encode())
         digest.update(hashlib.sha256(f.read_bytes()).digest())
     return digest.hexdigest()
@@ -167,12 +167,32 @@ def run_sandboxed(
     return subprocess.run(command, cwd=REPO, env=env, check=False).returncode
 
 
+def src_tree(commit: str) -> str:
+    return git("rev-parse", f"{commit}:src").strip()
+
+
+def refuse_as_champion(track: str, config: str, options_sha256: str) -> None:
+    if options_sha256 == configs.champion_sha256(track):
+        raise Refused(f"{config} does exactly as the champion does")
+
+
+def refuse_reference(track: str, config: str, options_sha256: str) -> None:
+    for row in ledger.references(track):
+        path = guard.REPO / row["path"]
+        now_ = configs.options_sha256(path) if path.exists() else ""
+        if options_sha256 in (row["options_sha256"], now_):
+            raise Refused(
+                f"{config} is the reference of {track}'s fixed margins: its look would show the "
+                "margins, so it is never a candidate"
+            )
+
+
 def pins(track: str, config: str) -> dict[str, Any]:
     """What a registration will be judged by, as it stands now."""
     candidate = configs.options_sha256(guard.track_config(track, config))
     champion = configs.champion_sha256(track)
-    if candidate == champion:
-        raise Refused(f"{config} does exactly as the champion does")
+    refuse_as_champion(track, config, candidate)
+    refuse_reference(track, config, candidate)
     return {
         "candidate": {"path": config, "options_sha256": candidate},
         "champion": champion,
@@ -201,6 +221,11 @@ def refuse_unready(
             problems += verdict.ready(
                 track, rungs, tier=tier, held=margins.held(track, tier), overlap=overlap
             )
+            if rungs and ledger.ladder_src(track, tier) != src_tree("HEAD"):
+                say(
+                    f"note: src/ has changed since {tier}'s null ladder was made. If the champion "
+                    f"behaves otherwise now, run {null}"
+                )
     if problems:
         raise Refused(f"no verdict could be given on {track}: " + "; ".join(problems))
 
@@ -210,14 +235,25 @@ def same_pair(look: dict[str, Any], track: str, pinned: dict[str, Any]) -> bool:
 
     registered = ledger.registration(look["attempt"])
     wanted = (pinned["candidate"]["options_sha256"], pinned["champion"])
-    if "champion" in registered:
-        return (registered["candidate"]["options_sha256"], registered["champion"]) == wanted
+    pinned_then = registered.get("candidate", {}).get("options_sha256"), registered.get("champion")
+    if pinned_then == wanted:
+        return True
     report = summarize.read_report(REPO / look["report"])
-    source = hashlib.sha256(configs.champion(track).read_bytes()).hexdigest()[:12]
-    if report["configs"][report["champion"]]["sha"] != source:
-        return False
+    sources = {name: str(c["sha"]) for name, c in report["configs"].items()}
+    champion = sources.pop(report["champion"])
     files = [guard.REPO / c for c in look["configs"]]
-    return any(configs.options_sha256(f) == wanted[0] for f in files if f.exists())
+    then = {configs.options_sha256_then(f, s) for f in files for s in sources.values()} - {None}
+    if then and wanted[0] not in then:
+        return False
+    before = configs.options_sha256_then(configs.champion(track), champion)
+    if before is not None and before != wanted[1]:
+        return False
+    if not then or before is None:
+        raise Refused(
+            f"{look['attempt']}'s look may have been of this candidate, but the config it read "
+            f"cannot be found ({look['configs']} or the champion's): ask the owner to restore it"
+        )
+    return True
 
 
 def refuse_looked_at(track: str, pinned: dict[str, Any]) -> None:
@@ -227,6 +263,24 @@ def refuse_looked_at(track: str, pinned: dict[str, Any]) -> None:
                 f"this candidate had its look against this champion as {row['attempt']}, whatever "
                 "came of it. A config with other options is a new candidate"
             )
+
+
+def refuse_undecided(track: str, attempt: str) -> None:
+    for other in ledger.open_attempts(track):
+        if other != attempt and ledger.has_looked(other):
+            raise Refused(
+                f"{other} has had its look and has no verdict, and a pass would move the champion "
+                f"under {attempt}: run `loop decide {other}` first"
+            )
+
+
+def refuse_failed_on_dev(attempt: str, reading: dict[str, Any]) -> None:
+    failed = [c["measure"] for c in reading["checks"] if c["check"] == "fixed" and not c["ok"]]
+    if failed:
+        raise Refused(
+            f"{attempt} fell past its fixed guard on dev ({', '.join(failed)}), so it gets no "
+            "look: close it as 'fail' with `loop record`"
+        )
 
 
 def refuse_open(track: str, what: str) -> None:
@@ -251,7 +305,18 @@ def refuse_moved(row: dict[str, Any]) -> None:
     )
     lock.refuse_other_rules(row["rules"], track)
     if row["champion"] != configs.champion_sha256(track):
-        raise Refused(f"{track}'s champion changed since {row['id']} was registered")
+        raise Refused(
+            f"{track}'s champion changed since {row['id']} was registered: {go_on(row['id'])}"
+        )
+
+
+def go_on(attempt: str) -> str:
+    if ledger.has_looked(attempt):
+        return (
+            "its look is spent, so put back what changed and run `loop decide`, or the owner "
+            f"voids it in {ledger.VOIDS.name}"
+        )
+    return "close it with `loop record` and register it again"
 
 
 def refuse_unpinned(track: str, attempt: str, given: list[str]) -> None:
@@ -264,13 +329,16 @@ def refuse_unpinned(track: str, attempt: str, given: list[str]) -> None:
         != row["candidate"]["options_sha256"]
     ):
         raise Refused(f"{given[0]} is not the candidate {attempt} was registered with")
+    refuse_reference(track, given[0], row["candidate"]["options_sha256"])
     refuse_looked_at(track, row)
-    quick = ledger.quick_of(attempt)
+    refuse_undecided(track, attempt)
+    quick = ledger.quick_of(attempt, src_tree("HEAD"))
     if quick is None:
         raise Refused(
-            f"{attempt} has no dev reading: run `loop quick REPORT --candidate NAME "
-            f"--attempt {attempt}` first"
+            f"{attempt} has no dev reading of the code as it stands: run "
+            f"`loop quick REPORT --candidate NAME --attempt {attempt}` first"
         )
+    refuse_failed_on_dev(attempt, quick["reading"])
     refuse_unready(track, attempt=row, overlap=quick["overlap"])
 
 
@@ -365,6 +433,7 @@ def cmd_null(args: argparse.Namespace) -> int:
         ("", rungs),
         ("_measures", lock.now()),
         ("_champion", configs.champion_sha256(args.track)),
+        ("_src", src_tree("HEAD")),
     ):
         ledger.bar({"track": args.track, "name": name + part, "value": value, "reason": reason})
     commit(
@@ -383,6 +452,11 @@ def dev_report(path: Path, name: str) -> dict[str, Any]:
         raise Refused(f"{path.name} is a {report['tier']} report; `loop quick` reads dev's")
     if name not in report["configs"] or name == report["champion"]:
         raise Refused(f"{name} is not a candidate in {path.name}")
+    if report["quick"]:
+        raise Refused(
+            f"{path.name} leaves out a pool that the null ladder holds: run the harness again "
+            "without --quick"
+        )
     if report.get("measures") != lock.now():
         raise Refused(f"{path.name} was made with other measures: run the harness again")
     champion = report["configs"][report["champion"]]["options_sha256"]
@@ -401,7 +475,13 @@ def reading_for(report: dict[str, Any], candidate: str, attempt: str) -> dict[st
         raise Refused(f"the report's config is not the candidate {attempt} was registered with")
     if report["dirty"]:
         raise Refused(f"the report was made from uncommitted files: {report['dirty']}")
-    logged = ledger.quick_of(attempt)
+    src = src_tree("HEAD")
+    if src_tree(report["head"]) != src:
+        raise Refused(
+            "the report was made by other code than a look would run (src/ differs): run the "
+            "harness again"
+        )
+    logged = ledger.quick_of(attempt, src)
     if logged:
         raise Refused(
             f"{attempt} has its dev reading, logged {logged['at']} for {logged['attempt']}: "
@@ -422,12 +502,15 @@ def cmd_quick(args: argparse.Namespace) -> int:
     attempt's first reading."""
     import summarize
 
-    path = REPO / args.report
+    path = (REPO / args.report).resolve()
     report = dev_report(path, args.candidate)
     track, champion = report["track"], report["champion"]
     candidate = report["configs"][args.candidate]["options_sha256"]
     if args.attempt:
         row = reading_for(report, candidate, args.attempt)
+        folder = REPO / "claude" / "improvement-loop" / "reports" / track / "dev"
+        if path.parent != folder:
+            raise Refused(f"an attempt's dev report is kept in {rel(folder)}, not at {path}")
         rungs, lines = ledger.pinned_ladder(row, "dev"), row.get("guard_lines")
     else:
         refuse_registered(track, candidate)
@@ -438,6 +521,11 @@ def cmd_quick(args: argparse.Namespace) -> int:
             track=track,
             tier="dev",
         )
+        if ledger.ladder_champion(track, "dev") != configs.champion_sha256(track):
+            raise Refused(
+                f"{track}'s dev null ladder is of another champion: run "
+                f"`loop null {track} --tier dev` first"
+            )
         rungs, lines = ledger.ladder(track, "dev"), None
     paired = summarize.paired(report, champion, args.candidate)
     try:
@@ -461,14 +549,15 @@ def cmd_quick(args: argparse.Namespace) -> int:
                 "attempt": args.attempt,
                 "candidate": args.candidate,
                 "head": head(),
-                "report": args.report,
+                "src": src_tree("HEAD"),
+                "report": rel(path),
                 "report_sha256": file_sha256(path),
                 "overlap": found["overlap"],
                 "reading": found,
             }
         )
         commit(
-            [*changed_in([args.report]), rel(ledger.LOOKS)],
+            [*changed_in([rel(path)]), rel(ledger.LOOKS)],
             f"Loop: {args.attempt} dev reading",
         )
     say(f"logged as {args.attempt}'s dev reading, which binds")
@@ -501,9 +590,9 @@ def cmd_decide(args: argparse.Namespace) -> int:
     refuse_uncommitted("a verdict is tied to a commit's rules")
     refuse_moved(row)
     seen, report, candidate = looked_report(row)
-    quick = ledger.quick_of(args.attempt)
+    quick = ledger.quick_of(args.attempt, src_tree(seen["head"]))
     if quick is None:
-        raise Refused(f"{args.attempt} has no dev reading logged")
+        raise Refused(f"{args.attempt} has no dev reading logged of the code its look ran")
     paired = summarize.paired(report, report["champion"], candidate)
     try:
         found = margins.decide(
@@ -535,6 +624,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
                     "candidate": candidate,
                     "overlap": found["overlap"],
                     "rungs": found["rungs"],
+                    "dev_reading": {k: quick[k] for k in ("attempt", "report", "report_sha256")},
                 },
                 "guardrails": {"checks": found["checks"], "flags": found["flags"]},
                 "decision": found["decision"],
@@ -558,6 +648,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
 def cmd_reference(args: argparse.Namespace) -> int:
     refuse_uncommitted("a reference is tied to a commit's code and configs")
     config = guard.track_config(args.track, args.config)
+    refuse_as_champion(args.track, args.config, configs.options_sha256(config))
     with unwritten_if_refused(ledger.MARGINS):
         entry = margins.refer(
             {
@@ -590,7 +681,10 @@ def cmd_margins(args: argparse.Namespace) -> int:
         raise Refused(f"the frozen splits changed ({bad}); no run until they are restored")
     refuse_uncommitted("the margins are tied to a commit")
     if (reference["trees"], reference["measures"]) != (trees(), lock.now()):
-        raise Refused("the code, the configs or the measures changed since the reference was made")
+        raise Refused(
+            "the code, the configs or the measures changed since the reference was made: run "
+            f"`loop reference {track}` again"
+        )
     name = f"{stamp()}-margins.json.gz"
     kept = guard.LOOP / "reports" / track / "dev" / name
     unkept = STATE / "cache" / "margins" / name
@@ -784,6 +878,11 @@ def commit(
     open_ = [a for track in guard.TRACKS for a in ledger.open_attempts(track)]
     lock.refuse_change(lock.at("HEAD"), lock.with_files("HEAD", chosen), open_)
     lock.refuse_rules_change(chosen, open_)
+    on_record = configs.OPTION_DEFAULTS.relative_to(REPO).as_posix()
+    if on_record in chosen:
+        before_ = git("show", f"HEAD:{on_record}", check=False)
+        configs.refuse_rewritten(before_, configs.OPTION_DEFAULTS.read_text())
+        configs.refuse_misrecorded(before_, configs.OPTION_DEFAULTS.read_text())
     public, private = split_private(chosen)
     if public:
         refuse_private_names(message)

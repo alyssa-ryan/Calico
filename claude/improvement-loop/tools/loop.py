@@ -249,6 +249,7 @@ def refuse_unready(
                 held=every_fixed if outdated else margins.held(track, tier),
                 overlap=overlap,
                 dev=ladders["dev"],
+                champion=None if attempt or not rungs else champion_cells(track, tier),
             )
             if rungs and ledger.ladder_src(track, tier) != src_tree("HEAD"):
                 say(
@@ -349,7 +350,7 @@ def go_on(attempt: str) -> str:
     return "close it with `loop record` and register it again"
 
 
-def refuse_unpinned(track: str, attempt: str, given: list[str]) -> None:
+def refuse_unpinned(track: str, attempt: str, given: list[str]) -> dict[str, Any]:
     row = ledger.registration(attempt)
     refuse_moved(row)
     if len(given) != 1:
@@ -370,6 +371,51 @@ def refuse_unpinned(track: str, attempt: str, given: list[str]) -> None:
         )
     refuse_failed_on_dev(attempt, quick["reading"])
     refuse_unready(track, attempt=row, overlap=quick["overlap"])
+    return refuse_untimed(row)
+
+
+def timing_key(row: dict[str, Any]) -> dict[str, str]:
+    harness = (guard.LOOP / "tools" / "harness.py").relative_to(REPO).as_posix()
+    return {
+        "candidate": row["candidate"]["options_sha256"],
+        "champion": row["champion"],
+        "src": src_tree("HEAD"),
+        "harness": git("rev-parse", f"HEAD:{harness}").strip(),
+        "home": current_home().name,
+    }
+
+
+def timing_runs(key: dict[str, str]) -> list[dict[str, Any]]:
+    rows = ledger.read(ledger.LOOKS)
+    return [
+        run for r in rows if r.get("kind") == "time" and r.get("key") == key for run in r["runs"]
+    ]
+
+
+def refuse_untimed(row: dict[str, Any]) -> dict[str, Any]:
+    """The timing that lets an attempt look: of this candidate and code, within the limit."""
+    runs = timing_runs(timing_key(row))
+    if not runs:
+        raise Refused(
+            f"{row['id']} is not timed for the code as it stands: run `loop time {row['id']}`"
+        )
+    reading = timed(runs)
+    if not reading["ok"]:
+        slow = (
+            f"{row['id']} is too slow ({reading['candidate']:.2f} s at its slowest pool against "
+            f"the champion's {reading['champion']:.2f} s)"
+        )
+        if len(runs) < verdict.TIMING_GOES * verdict.TIMING_RUNS:
+            raise Refused(f"{slow}: run `loop time {row['id']}` again; that reading is final")
+        raise Refused(f"{slow}: it gets no look; close it as 'fail' with `loop record`")
+    return reading
+
+
+def timed(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return verdict.timed(runs)
+    except verdict.NoBarError as exc:
+        raise Refused(str(exc)) from None
 
 
 def run_harness(
@@ -403,9 +449,10 @@ def look(
     refuse_uncommitted("a look is tied to a commit")
     kind = "null" if nulls else "look"
     n = 0 if nulls else ledger.may_look(track, tier, attempt, final=final)
+    timing = None
     if not nulls and tier == "validation" and attempt:
         receipts.refuse_look(attempt)
-        refuse_unpinned(track, attempt, given)
+        timing = refuse_unpinned(track, attempt, given)
     epoch = int(ledger.bars()[track].get("validation_epoch", 1))
     name = "nulls" if nulls else f"look{n}"
     out = guard.LOOP / "reports" / track / tier / f"{stamp()}-{name}.json.gz"
@@ -424,6 +471,7 @@ def look(
             "head": head(),
             "report": rel(out),
             "report_sha256": file_sha256(out),
+            **({"timing": timing} if timing else {}),
         }
     )
     return out
@@ -472,7 +520,9 @@ def cmd_null(args: argparse.Namespace) -> int:
     )
     say(json.dumps(rungs, indent=1))
     held = {fixed.measure for fixed in verdict.RULES[args.track].fixed}
-    problems = verdict.ready(args.track, rungs, tier=args.tier, held=held)
+    problems = verdict.ready(
+        args.track, rungs, tier=args.tier, held=held, champion=champion_cells(args.track, args.tier)
+    )
     if problems:
         say("no verdict can be given by this ladder: " + "; ".join(problems))
     return 0
@@ -659,6 +709,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
                     "overlap": found["overlap"],
                     "rungs": found["rungs"],
                     "dev_reading": {k: quick[k] for k in ("attempt", "report", "report_sha256")},
+                    "timing": seen.get("timing"),
                 },
                 "guardrails": {"checks": found["checks"], "flags": found["flags"]},
                 "decision": found["decision"],
@@ -676,6 +727,124 @@ def cmd_decide(args: argparse.Namespace) -> int:
     say(json.dumps(found, indent=1, ensure_ascii=False))
     if lowered:
         say(f"{track}'s fixed margins changed: {margins.SAVE} before its next verdict")
+    return 0
+
+
+def null_speed(track: str) -> float:
+    """The champion's speed in the newest dev null run."""
+    import summarize
+
+    report = null_report(track, "dev")
+    return float(summarize.speed(track, report["results"][report["champion"]]))
+
+
+def null_report(track: str, tier: str) -> dict[str, Any]:
+    import summarize
+
+    rows = [
+        r
+        for r in ledger.read(ledger.LOOKS)
+        if r.get("kind") == "null" and r["track"] == track and r["tier"] == tier
+    ]
+    if not rows:
+        raise Refused(f"{track} has no {tier} null run: run `loop null {track} --tier {tier}`")
+    return summarize.read_report(REPO / rows[-1]["report"])
+
+
+def champion_cells(track: str, tier: str) -> dict[str, float] | None:
+    """The champion's value in each cell its averaged measure is judged by."""
+    import summarize
+
+    cells = verdict.RULES[track].averaged
+    if cells is None:
+        return None
+    report = null_report(track, tier)
+    found = summarize.summary(report, report["champion"])
+    prefix = f"{cells.measure}:"
+    return {
+        k: float(v["point"])
+        for k, v in found.items()
+        if k.startswith(prefix) and v.get("point") is not None
+    }
+
+
+def pool_seconds(track: str, results: dict[str, Any]) -> dict[str, float]:
+    if track.startswith("strongest"):
+        return {
+            f"{cell}|{p['unit']}": float(p["seconds"]) for cell, ps in results.items() for p in ps
+        }
+    return {f"{s['pool']}|{s['unit']}|{s['k']}": float(s["seconds"]) for s in results["sets"]}
+
+
+def cmd_time(args: argparse.Namespace) -> int:
+    """Times an attempt's candidate against the champion on dev, before its look."""
+    import summarize
+
+    refuse_uncommittable()
+    row = ledger.registration(args.attempt)
+    track = row["track"]
+    if args.attempt not in ledger.open_attempts(track):
+        raise Refused(f"{args.attempt} is not open")
+    refuse_moved(row)
+    refuse_uncommitted("a timing is tied to a commit's code")
+    quick = ledger.quick_of(args.attempt, src_tree("HEAD"))
+    if quick is None:
+        raise Refused(
+            f"{args.attempt} has no dev reading of the code as it stands: run "
+            f"`loop quick REPORT --candidate NAME --attempt {args.attempt}` first"
+        )
+    refuse_looked_at(track, row)
+    refuse_failed_on_dev(args.attempt, quick["reading"])
+    refuse_unready(track, attempt=row, overlap=quick["overlap"])
+    key = timing_key(row)
+    before = timing_runs(key)
+    if len(before) >= verdict.TIMING_GOES * verdict.TIMING_RUNS:
+        raise Refused(f"{args.attempt}'s timing is final: {timed(before)}")
+    if before:
+        reading = timed(before)
+        slow = reading["champion"] > verdict.CHAMPION_SLOW * null_speed(track)
+        if reading["ok"] and not slow:
+            raise Refused(f"{args.attempt} is timed within the limit: {reading}")
+    config = guard.track_config(track, row["candidate"]["path"])
+    runs = []
+    for n in range(verdict.TIMING_RUNS):
+        out = STATE / "cache" / "timing" / f"{stamp()}-{n}.json.gz"
+        try:
+            run_harness(track, "dev", [config], out)
+            report = summarize.read_report(out)
+        finally:
+            out.unlink(missing_ok=True)
+        names = {
+            info["options_sha256"]: name
+            for name, info in report["configs"].items()
+            if name != report["champion"]
+        }
+        if key["candidate"] not in names:
+            raise Refused(f"the timing run did not hold {args.attempt}'s candidate")
+        runs.append(
+            {
+                side: pool_seconds(track, report["results"][name])
+                for side, name in (
+                    ("champion", report["champion"]),
+                    ("candidate", names[key["candidate"]]),
+                )
+            }
+        )
+    reading = timed([*before, *runs])
+    with unwritten_if_refused(ledger.LOOKS):
+        ledger.log_look(
+            {
+                "track": track,
+                "tier": "dev",
+                "kind": "time",
+                "attempt": args.attempt,
+                "key": key,
+                "runs": runs,
+                "reading": reading,
+            }
+        )
+        commit([rel(ledger.LOOKS)], f"Loop: {args.attempt} timed")
+    say(json.dumps(reading, indent=1))
     return 0
 
 
@@ -1291,6 +1460,9 @@ def parser() -> argparse.ArgumentParser:
     qk.add_argument("--candidate", required=True)
     qk.add_argument("--attempt", default="", help="logs the reading for this attempt, once")
     qk.set_defaults(func=cmd_quick)
+    tm = sub.add_parser("time")
+    tm.add_argument("attempt")
+    tm.set_defaults(func=cmd_time)
     rf = sub.add_parser("reference")
     rf.add_argument("track", choices=guard.TRACKS)
     rf.add_argument("--config", required=True)

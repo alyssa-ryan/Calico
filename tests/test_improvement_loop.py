@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -33,6 +33,9 @@ import reviews  # noqa: E402
 import splits  # noqa: E402
 import summarize  # noqa: E402
 import verdict  # noqa: E402
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 TRACK = "strongest-yours"
 
@@ -993,7 +996,6 @@ def test_a_gain_whose_interval_reaches_zero_is_partial() -> None:
     [
         {"precision": measured(-0.05, -0.07, -0.03)},
         {"repeat_excess": measured(0.05, 0.03, 0.07)},
-        {"seconds": {"champion": 10.0, "candidate": 16.0}},
         {"precision:place@12": measured(-0.2, -0.3, -0.1)},
     ],
 )
@@ -1073,6 +1075,7 @@ GENERAL_LADDER = [
             "kept_lift": 0.1,
             "laion_pct": 0.01,
             "auc_within": 0.01,
+            **{f"kept_lift:{c}": 0.1 for c in ("50@12", "place@12", "place@200")},
         },
     )
 ]
@@ -1084,6 +1087,7 @@ def general(laion: dict[str, Any] | None, **over: Any) -> dict[str, Any]:
         "repeat_excess": HELD,
         "precision": HELD,
         "kept_lift": HELD,
+        **{f"kept_lift:{c}": HELD for c in ("50@12", "place@12", "place@200")},
         "auc_within": HELD,
         "seconds": SECONDS,
         "overlap": 0.6,
@@ -1119,6 +1123,221 @@ def test_general_may_not_pick_what_laion_ranks_lower() -> None:
 def test_general_is_not_decided_without_laion() -> None:
     with pytest.raises(verdict.NoBarError, match="laion_pct"):
         decided("strongest-general", general(None), GENERAL_LADDER)
+
+
+CELLS = ("50@12", "place@12", "place@50", "5000@12", "5000@50")
+LONG = ("place@200", "5000@200")
+KEPT = "kept_lift"
+
+
+def kept_ladder(spread: float = 0.1, **over: float) -> list[dict[str, Any]]:
+    cells = {f"{KEPT}:{c}": over.get(c, spread) for c in (*CELLS, *LONG)}
+    return [rung(0.3, 0.6, {**GENERAL_LADDER[0]["sd"], **cells})]
+
+
+def lifted(difference: float, champion: float = 2.0, *, worse: bool = False) -> dict[str, Any]:
+    low = -1.0 if worse else min(difference, 0.0) - 1.0
+    high = -0.5 if worse else max(difference, 0.0) + 1.0
+    return {**measured(difference, low, high), "champion": champion}
+
+
+def kept(moves: dict[str, Any] | None = None, *, without: tuple[str, ...] = (), **over: Any) -> Any:
+    cells = {f"{KEPT}:{c}": lifted(0.0) for c in (*CELLS, *LONG) if c not in without}
+    for name, move in (moves or {}).items():
+        cells[f"{KEPT}:{name}"] = move if isinstance(move, dict) else lifted(move)
+    return general(HELD, **cells, **over)
+
+
+def general_on(
+    paired: dict[str, Any], ladder: list[dict[str, Any]] | None = None, **over: Any
+) -> Any:
+    return decided("strongest-general", paired, ladder or kept_ladder(), **over)
+
+
+def test_kept_lift_is_judged_by_its_cells_without_the_long_lists() -> None:
+    got = general_on(kept(kept_lift=measured(-5.0, -6.0, -4.0)))
+    assert got["decision"] == "pass"
+    cells = check(got, "not worse", "kept_lift_cells")
+    assert cells["bar"] == pytest.approx(-0.2)
+    assert sorted(cells["cells"]) == sorted(CELLS)
+    assert "kept_lift" not in [c.get("measure") for c in got["checks"]]
+
+
+def test_a_fall_across_the_cells_fails_and_a_smaller_one_passes() -> None:
+    assert general_on(kept(dict.fromkeys(CELLS, -0.19)))["decision"] == "pass"
+    assert general_on(kept(dict.fromkeys(CELLS, -0.21)))["decision"] == "fail"
+
+
+def test_one_cell_rising_cannot_hide_the_others_falling() -> None:
+    rise = {"place@50": 9.0, **dict.fromkeys(("50@12", "place@12", "5000@12", "5000@50"), -0.35)}
+    got = general_on(kept(rise))
+    cells = check(got, "not worse", "kept_lift_cells")
+    assert cells["gain"] == pytest.approx((0.2 - 4 * 0.35) / 5)
+    assert got["decision"] == "fail"
+
+
+def test_a_line_on_the_cells_tightens_them_and_a_line_on_kept_lift_says_where_it_goes() -> None:
+    fall = kept(dict.fromkeys(CELLS, -0.15))
+    assert general_on(fall)["decision"] == "pass"
+    assert general_on(fall, lines={"kept_lift_cells": 0.1})["decision"] == "fail"
+    assert "kept_lift_cells" in str(verdict.line_problem("strongest-general", {KEPT: 0.1}))
+    assert verdict.line_problem("strongest-general", {"kept_lift_cells": 0.1}) is None
+
+
+def cells_worse(found: dict[str, Any]) -> list[str]:
+    (one,) = [c for c in found["checks"] if c["check"] == "no cell shown worse"]
+    return list(one["worse"])
+
+
+def test_a_cell_of_one_place_shown_worse_fails() -> None:
+    got = general_on(kept({"place@12": lifted(-0.05, worse=True)}))
+    assert got["decision"] == "fail"
+    assert cells_worse(got) == ["place@12"]
+
+
+def test_the_long_list_of_one_place_is_still_judged_by_its_own_interval() -> None:
+    got = general_on(kept({"place@200": lifted(-0.05, worse=True)}))
+    assert got["decision"] == "fail"
+    assert cells_worse(got) == ["place@200"]
+
+
+def test_a_pool_of_many_places_the_ladder_lacks_is_a_fail_not_a_refusal() -> None:
+    ladder = kept_ladder()
+    del ladder[0]["sd"][f"{KEPT}:5000@12"]
+    got = general_on(kept(), ladder)
+    assert got["decision"] == "fail"
+    assert check(got, "not worse", "kept_lift_cells")["unladdered"] == ["5000@12"]
+
+
+@pytest.mark.parametrize("cell", ["5000@12", "5000@50", "5000@200"])
+def test_a_pool_of_many_places_is_not_judged_by_its_own_interval(cell: str) -> None:
+    got = general_on(kept({cell: lifted(-0.05, worse=True)}))
+    assert got["decision"] == "pass"
+    assert cells_worse(got) == []
+
+
+@pytest.mark.parametrize("cell", ["5000@12", "5000@50"])
+def test_a_pool_of_many_places_fails_past_three_of_its_spreads(cell: str) -> None:
+    ladder = kept_ladder(**{cell: 0.5})
+    assert general_on(kept({cell: -1.45}), ladder)["decision"] == "pass"
+    got = general_on(kept({cell: -1.55}), ladder)
+    assert got["decision"] == "fail"
+    pooled = check(got, "pooled cell", f"{KEPT}:{cell}")
+    assert (pooled["bar"], pooled["ok"]) == (pytest.approx(-1.5), False)
+
+
+@pytest.mark.parametrize("cell", LONG)
+def test_a_long_list_falling_by_half_its_lift_is_flagged_and_decides_nothing(cell: str) -> None:
+    assert general_on(kept({cell: lifted(-0.9)}))["flags"] == []
+    got = general_on(kept({cell: lifted(-1.1)}))
+    assert got["decision"] == "pass"
+    assert [f["measure"] for f in got["flags"]] == [f"{KEPT}:{cell}"]
+
+
+@pytest.mark.parametrize("tier", ["dev", "validation"])
+def test_a_cell_the_candidate_lacks_is_a_fail_not_a_refusal(tier: str) -> None:
+    got = general_on(kept(without=("place@50",)), tier=tier)
+    assert got["decision"] == "fail"
+    assert check(got, "not worse", "kept_lift_cells")["missing"] == ["place@50"]
+
+
+def test_a_cell_the_ladder_lacks_is_a_fail_not_a_refusal() -> None:
+    ladder = kept_ladder()
+    del ladder[0]["sd"][f"{KEPT}:place@50"]
+    got = general_on(kept(), ladder)
+    assert got["decision"] == "fail"
+    assert check(got, "not worse", "kept_lift_cells")["unladdered"] == ["place@50"]
+
+
+def general_ready(rungs: list[dict[str, Any]], **over: Any) -> str:
+    given = {"tier": "validation", "held": set(), **over}
+    return " ".join(verdict.ready("strongest-general", rungs, **given))
+
+
+def kept_whole(**cells: float) -> list[dict[str, Any]]:
+    rungs = whole_ladder("strongest-general")
+    for r in rungs:
+        for c in (*CELLS, *LONG):
+            r["sd"][f"{KEPT}:{c}"] = r["se"][f"{KEPT}:{c}"] = cells.get(c, 0.1)
+            r["sd_centred"] = r["sd"]
+    return rungs
+
+
+def test_kept_lifts_cells_must_be_the_same_on_every_rung() -> None:
+    assert general_ready(kept_whole()) == ""
+    rungs = kept_whole()
+    del rungs[3]["sd"][f"{KEPT}:place@50"]
+    assert "place@50" in general_ready(rungs)
+    bare = whole_ladder("strongest-general")
+    assert "kept_lift" in general_ready(bare)
+
+
+def test_a_cell_whose_spread_is_past_half_the_champions_lift_stops_the_track() -> None:
+    lifts = {f"{KEPT}:{c}": 2.0 for c in (*CELLS, *LONG)}
+    assert general_ready(kept_whole(), champion=lifts) == ""
+    wide = general_ready(kept_whole(**{"5000@12": 1.1}), champion=lifts)
+    assert "5000@12" in wide
+    assert "half" in wide
+    assert general_ready(kept_whole(**{"5000@200": 9.0}), champion=lifts) == ""
+
+
+@pytest.mark.parametrize("track", guard.TRACKS)
+def test_speed_is_shown_and_never_decides(track: str) -> None:
+    rungs = whole_ladder(track)
+    if track == "strongest-general":
+        rungs = kept_whole()
+    known = held(track, "validation")
+    names = {n for r in rungs for n in r["sd"]}
+    slow = {"champion": 1.0, "candidate": 9.0}
+    paired = {**dict.fromkeys(names, HELD), "seconds": slow, "overlap": 0.5}
+    got = verdict.decide(
+        track, paired, rungs, tier="validation", allowances=dict.fromkeys(known, 0.0)
+    )
+    assert "speed" not in [c["check"] for c in got["checks"]]
+    (flag,) = [f for f in got["flags"] if f["measure"] == "seconds"]
+    assert (flag["champion"], flag["candidate"]) == (1.0, 9.0)
+
+
+@pytest.mark.parametrize(
+    ("champion", "candidate", "ok"),
+    [(1.0, 2.0, True), (1.0, 2.01, False), (4.0, 6.0, True), (4.0, 6.1, False)],
+)
+def test_a_candidate_may_take_half_as_long_again_or_a_second_more(
+    champion: float, candidate: float, ok: bool
+) -> None:
+    assert verdict.fast_enough(champion, candidate) is ok
+
+
+def runs(*pairs: tuple[dict[str, float], dict[str, float]]) -> list[dict[str, Any]]:
+    return [{"champion": a, "candidate": b} for a, b in pairs]
+
+
+def test_a_timing_takes_each_pools_fastest_run_then_the_slowest_pool() -> None:
+    got = verdict.timed(
+        runs(
+            ({"whole|12": 3.0, "place|50": 0.5}, {"whole|12": 9.0, "place|50": 0.4}),
+            ({"whole|12": 2.0, "place|50": 0.9}, {"whole|12": 3.5, "place|50": 0.6}),
+            ({"whole|12": 2.5, "place|50": 0.7}, {"whole|12": 2.9, "place|50": 3.2}),
+        )
+    )
+    assert (got["champion"], got["candidate"], got["ok"]) == (2.0, 2.9, True)
+    assert got["runs"] == 3
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        runs(({"whole|12": 1.0}, {"place|50": 1.0})),
+        runs(({"a": 1.0, "b": 1.0}, {"a": 1.0, "b": 1.0}), ({"a": 1.0}, {"a": 1.0})),
+        [],
+    ],
+    ids=["two sides", "two runs", "no run"],
+)
+def test_a_timing_whose_runs_do_not_hold_the_same_pools_is_refused(
+    given: list[dict[str, Any]],
+) -> None:
+    with pytest.raises(verdict.NoBarError, match="pools"):
+        verdict.timed(given)
 
 
 STORY_SPREAD = {
@@ -1288,6 +1507,7 @@ def test_a_registered_line_only_tightens_a_guard() -> None:
     ("track", "lines", "says"),
     [
         (TRACK, {"kept_lift": 0.1}, "kept_lift"),
+        ("strongest-general", {"kept_lift": 0.1}, "kept_lift_cells"),
         (TRACK, {"precision": 0}, "positive"),
         (TRACK, {"precision": -0.1}, "positive"),
         (TRACK, {"precision": True}, "positive"),
@@ -1330,7 +1550,7 @@ def held(track: str, tier: str) -> set[str]:
 @pytest.mark.parametrize("track", guard.TRACKS)
 @pytest.mark.parametrize("tier", ["dev", "validation"])
 def test_a_whole_ladder_is_ready_and_decides(track: str, tier: str) -> None:
-    rungs = whole_ladder(track)
+    rungs = kept_whole() if track == "strongest-general" else whole_ladder(track)
     known = held(track, tier)
     assert verdict.ready(track, rungs, tier=tier, held=known, overlap=0.6, dev=rungs) == []
     names = {n for r in rungs for n in r["sd"]}
@@ -2125,6 +2345,7 @@ def running(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str]
     monkeypatch.setattr(loop, "repo_head", lambda _: "h")
     monkeypatch.setattr(loop, "pins", lambda *_: PINS)
     monkeypatch.setattr(loop, "refuse_unready", lambda *_, **__: None)
+    monkeypatch.setattr(loop, "refuse_untimed", lambda *_: TIMED)
     return said
 
 
@@ -3643,6 +3864,8 @@ def bench(
 
 PINS_OF = loop.pins
 REFUSE_UNREADY = loop.refuse_unready
+REFUSE_UNTIMED = loop.refuse_untimed
+TIMED = {"champion": 1.0, "candidate": 1.1, "runs": 3, "ok": True}
 
 
 def test_the_pins_are_the_candidate_the_champion_the_ladders_the_rules_and_the_measures(
@@ -3796,10 +4019,11 @@ def test_the_margins_reference_is_never_a_candidate(bench: Bench) -> None:
     quick_row(attempt)
     loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
     refer_to(CANDIDATE)
-    for ask in (
+    asks: tuple[Callable[[], object], ...] = (
         lambda: loop.pins(TRACK, CANDIDATE),
         lambda: loop.refuse_unpinned(TRACK, attempt, [CANDIDATE]),
-    ):
+    )
+    for ask in asks:
         with pytest.raises(guard.Refused, match="reference"):
             ask()
     loop.pins(TRACK, CANDIDATE.replace("l2-300", "dino"))
@@ -4084,7 +4308,7 @@ def test_validation_opens_only_after_the_pins_are_checked(
         loop.look(TRACK, "validation", attempt, [CANDIDATE])
 
 
-def seen(bench: Bench, attempt: str) -> None:
+def seen(bench: Bench, attempt: str, **over: Any) -> None:
     bench.report["tier"] = "validation"
     ledger.log_look(
         {
@@ -4094,6 +4318,7 @@ def seen(bench: Bench, attempt: str) -> None:
             "head": "look",
             "report": "r.json.gz",
             "report_sha256": hashlib.sha256(b"a report").hexdigest(),
+            **over,
         }
     )
 
@@ -4537,3 +4762,281 @@ def test_a_dev_reading_without_its_margin_names_only_the_margins_command(bench: 
     with pytest.raises(guard.Refused, match="loop margins story-yours") as refused:
         bench.quick()
     assert "loop null" not in str(refused.value)
+
+
+KEY = {"candidate": "c", "champion": "y", "src": "s", "harness": "h", "home": "home-1"}
+
+
+def pools(**seconds: float) -> dict[str, Any]:
+    return {"place@12": [{"unit": u, "seconds": v} for u, v in seconds.items()]}
+
+
+@dataclasses.dataclass
+class Clock:
+    """The dev evaluations a timing runs, each with its own seconds."""
+
+    bench: Bench
+    times: list[tuple[float, float]]
+    ran: list[tuple[str, list[str]]]
+
+    def run(self, track: str, tier: str, given: list[Path], out: Path) -> None:
+        champion, candidate = self.times.pop(0)
+        self.bench.report["results"] = {
+            "y0": pools(whole=champion, a=0.1),
+            "c": pools(whole=candidate, a=0.1),
+        }
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("timing")
+        self.ran.append((tier, [p.name for p in given]))
+        assert track == TRACK
+
+
+@pytest.fixture
+def clock(bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Clock:
+    made = Clock(bench, [], [])
+    monkeypatch.setattr(loop, "run_harness", made.run)
+    monkeypatch.setattr(loop, "STATE", tmp_path / ".loop")
+    monkeypatch.setattr(loop, "timing_key", keyed)
+    monkeypatch.setattr(loop, "null_speed", lambda _: 1.0)
+    monkeypatch.setattr(loop, "refuse_untimed", REFUSE_UNTIMED)
+    return made
+
+
+def keyed(row: dict[str, Any], **over: str) -> dict[str, str]:
+    return {**KEY, "candidate": row["candidate"]["options_sha256"], **over}
+
+
+def timings() -> list[dict[str, Any]]:
+    return [r for r in ledger.read(ledger.LOOKS) if r.get("kind") == "time"]
+
+
+def test_a_timing_runs_the_dev_evaluation_three_times_and_keeps_the_fastest(
+    clock: Clock, tmp_path: Path
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+    clock.times = [(3.0, 9.0), (1.0, 1.4), (2.0, 5.0)]
+    assert ran("time", attempt) == 0
+    assert clock.ran == [("dev", ["l2-300.toml"])] * 3
+    (row,) = timings()
+    assert (row["tier"], row["attempt"]) == ("dev", attempt)
+    assert row["key"] == keyed(ledger.registration(attempt))
+    assert row["reading"] == {"champion": 1.0, "candidate": 1.4, "runs": 3, "ok": True}
+    assert [r["candidate"]["place@12|whole"] for r in row["runs"]] == [9.0, 1.4, 5.0]
+    assert clock.bench.said[-1] == (["looks.jsonl"], f"Loop: {attempt} timed")
+    assert not list((tmp_path / ".loop").rglob("*.json*"))
+    assert ledger.budget(TRACK)[0] == 0
+
+
+def test_a_timing_needs_an_open_attempt_and_its_dev_reading(clock: Clock) -> None:
+    attempt = clock.bench.attempt()
+    with pytest.raises(guard.Refused, match="loop quick"):
+        ran("time", attempt)
+    quick_row(attempt)
+    ledger.record(by_hand(attempt, decision="not-built", built=False), head="h", registered_in="r")
+    with pytest.raises(guard.Refused, match="not open"):
+        ran("time", attempt)
+    assert clock.ran == []
+
+
+@pytest.mark.parametrize(
+    ("first", "again"),
+    [((1.0, 2.5), True), ((1.6, 1.7), True), ((1.0, 1.1), False)],
+    ids=["too slow", "slow champion", "within the limit"],
+)
+def test_a_second_go_is_run_only_when_the_first_was_too_slow_or_the_champion_slow(
+    clock: Clock, first: tuple[float, float], again: bool
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+    clock.times = [first] * 3
+    ran("time", attempt)
+    clock.times = [(1.0, 1.9)] * 3
+    if not again:
+        with pytest.raises(guard.Refused, match="within the limit"):
+            ran("time", attempt)
+        return
+    ran("time", attempt)
+    assert timings()[-1]["reading"]["runs"] == 6
+    assert timings()[-1]["reading"]["candidate"] == min(first[1], 1.9)
+    with pytest.raises(guard.Refused, match="final"):
+        ran("time", attempt)
+
+
+def test_a_look_needs_a_timing_of_this_code_within_the_limit(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+    with pytest.raises(guard.Refused, match=f"loop time {attempt}"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    clock.times = [(1.0, 2.5)] * 6
+    ran("time", attempt)
+    ran("time", attempt)
+    with pytest.raises(guard.Refused, match="loop record"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    monkeypatch.setattr(loop, "timing_key", lambda row: keyed(row, harness="other"))
+    with pytest.raises(guard.Refused, match=f"loop time {attempt}"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+
+
+def test_a_first_timing_too_slow_points_to_the_second_and_the_second_to_closing(
+    clock: Clock,
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+    clock.times = [(1.0, 2.5)] * 6
+    ran("time", attempt)
+    with pytest.raises(guard.Refused, match=f"run `loop time {attempt}` again") as first:
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    assert "loop record" not in str(first.value)
+    ran("time", attempt)
+    with pytest.raises(guard.Refused, match="loop record"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+
+
+def test_a_timing_of_code_that_is_not_committed_or_of_a_moved_attempt_is_refused(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+    monkeypatch.setattr(loop, "uncommitted", lambda: ["src/calico/x.py"])
+    with pytest.raises(guard.Refused, match="commit first"):
+        ran("time", attempt)
+    monkeypatch.setattr(loop, "uncommitted", list)
+    ledger.VOIDS.write_text(f"{attempt}\tthe rule crashed\n")
+    with pytest.raises(guard.Refused, match="voided"):
+        ran("time", attempt)
+    assert clock.ran == []
+
+
+def test_a_timing_is_refused_for_an_attempt_that_could_not_look(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = clock.bench.attempt()
+    quick_row(attempt)
+
+    def unready(*_: object, **__: object) -> None:
+        raise guard.Refused("no verdict could be given")
+
+    monkeypatch.setattr(loop, "refuse_unready", unready)
+    with pytest.raises(guard.Refused, match="no verdict could be given"):
+        ran("time", attempt)
+    with pytest.raises(guard.Refused, match="no verdict could be given"):
+        loop.refuse_unpinned(TRACK, attempt, [CANDIDATE])
+    assert clock.ran == []
+
+
+def test_the_look_logs_the_timing_that_let_it_through(
+    bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = bench.attempt()
+
+    def harness(_track: str, _tier: str, _given: list[Path], out: Path, **__: object) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("a look")
+
+    monkeypatch.setattr(guard, "LOOP", tmp_path / "claude" / "improvement-loop")
+    monkeypatch.setattr(ledger, "verify_splits", list)
+    monkeypatch.setattr(ledger, "may_look", lambda *_, **__: 1)
+    monkeypatch.setattr(receipts, "refuse_look", lambda _: None)
+    monkeypatch.setattr(loop, "refuse_unpinned", lambda *_: TIMED)
+    monkeypatch.setattr(guard, "track_config", lambda _, path: Path(path))
+    monkeypatch.setattr(loop, "run_harness", harness)
+    loop.look(TRACK, "validation", attempt, [CANDIDATE])
+    loop.look(TRACK, "validation", None, [], nulls="0.1")
+    with_timing, null = ledger.read(ledger.LOOKS)
+    assert with_timing["timing"] == TIMED
+    assert "timing" not in null
+
+
+def test_another_attempt_on_the_same_candidate_gets_the_same_timing(clock: Clock) -> None:
+    first = clock.bench.attempt()
+    quick_row(first)
+    clock.times = [(1.0, 1.1)] * 3
+    ran("time", first)
+    ledger.record(by_hand(first, decision="not-built", built=False), head="h", registered_in="r")
+    again = clock.bench.attempt()
+    quick_row(again)
+    assert loop.refuse_untimed(ledger.registration(again))["runs"] == 3
+    with pytest.raises(guard.Refused, match="within the limit"):
+        ran("time", again)
+
+
+def test_the_timing_is_of_the_candidate_the_champion_the_code_and_the_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(loop, "src_tree", lambda _: "s")
+    monkeypatch.setattr(loop, "git", lambda *a, **__: f"{a[-1]}\n")
+    monkeypatch.setattr(loop, "current_home", lambda: Path("homes/home-1"))
+    row = {"candidate": {"options_sha256": "c"}, "champion": "y"}
+    assert loop.timing_key(row) == {
+        "candidate": "c",
+        "champion": "y",
+        "src": "s",
+        "harness": "HEAD:claude/improvement-loop/tools/harness.py",
+        "home": "home-1",
+    }
+
+
+def test_a_verdict_on_a_look_from_before_timings_carries_none(bench: Bench) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt)
+    seen(bench, attempt)
+    decide(attempt)
+    (row,) = ledger.read(ledger.LEDGER)
+    assert row["validation"]["timing"] is None
+
+
+def test_a_verdict_carries_the_timing_its_look_was_let_through_by(bench: Bench) -> None:
+    attempt = bench.attempt()
+    quick_row(attempt)
+    seen(bench, attempt, timing=TIMED)
+    decide(attempt)
+    (row,) = ledger.read(ledger.LEDGER)
+    assert row["validation"]["timing"] == TIMED
+
+
+def test_a_new_ladder_is_checked_against_the_champions_lift_in_each_cell(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lifts = {f"{KEPT}:{c}": 2.0 for c in (*CELLS, *LONG)}
+    monkeypatch.setattr(loop, "champion_cells", lambda *_: lifts)
+    monkeypatch.setattr(margins, "outdated", lambda _: None)
+    monkeypatch.setattr(margins, "held", lambda *_: set())
+    monkeypatch.setattr(loop, "src_tree", lambda _: None)
+    for tier in ("dev", "validation"):
+        null_ladder("strongest-general", tier, kept_whole())
+    loop.refuse_unready("strongest-general")
+    null_ladder("strongest-general", "validation", kept_whole(**{"5000@12": 1.1}))
+    with pytest.raises(guard.Refused, match="half the champion"):
+        loop.refuse_unready("strongest-general")
+
+
+def test_a_new_ladder_says_when_a_cell_is_too_wide_to_judge_by(
+    bench: Bench,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lifts = {f"{KEPT}:{c}": 2.0 for c in (*CELLS, *LONG)}
+    out = tmp_path / "n.json"
+    out.write_text("{}")
+    monkeypatch.setattr(loop, "look", lambda *_, **__: out)
+    monkeypatch.setattr(summarize, "ladder", lambda _: kept_whole(**{"5000@12": 1.1}))
+    monkeypatch.setattr(loop, "champion_cells", lambda *_: lifts)
+    monkeypatch.setattr(loop, "src_tree", lambda _: "s")
+    ran("null", "strongest-general")
+    assert "half the champion" in capsys.readouterr().out
+
+
+def test_a_champion_cell_without_a_value_is_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(loop, "null_report", lambda *_: {"champion": "g0"})
+    found = {
+        f"{KEPT}:place@12": {"point": 1.5},
+        f"{KEPT}:place@50": {"point": None},
+        "precision": {"point": 0.5},
+    }
+    monkeypatch.setattr(summarize, "summary", lambda *_: found)
+    assert loop.champion_cells("strongest-general", "dev") == {f"{KEPT}:place@12": 1.5}
+    assert loop.champion_cells(TRACK, "dev") is None

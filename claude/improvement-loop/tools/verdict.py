@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Mapping, Sequence
 
 SPEED_RATIO = 1.5
 SPEED_SLACK = 1.0
@@ -17,6 +17,12 @@ MIN_NULLS = 16
 MIN_UNITS = 3
 BAND_SLACK = 0.03
 PLACES_LOST = 1.5
+CELL_CAP_SDS = 2.0
+POOLED_SDS = 3.0
+LONG_FALL = 0.5
+CHAMPION_SLOW = 1.5
+TIMING_RUNS = 3
+TIMING_GOES = 2
 ROUNDING = 1e-12
 OUTSIDE = "outside the ladder"
 
@@ -30,6 +36,22 @@ class Fixed:
 
 
 @dataclass(frozen=True)
+class Cells:
+    measure: str
+    name: str
+    long: tuple[str, ...]
+    mixed: tuple[str, ...]
+
+    def key(self, cell: str) -> str:
+        return f"{self.measure}:{cell}"
+
+    def of(self, names: Collection[str]) -> list[str]:
+        prefix = f"{self.measure}:"
+        found = (n.removeprefix(prefix) for n in names if n.startswith(prefix))
+        return sorted(c for c in found if c not in self.long)
+
+
+@dataclass(frozen=True)
 class Rule:
     gains: tuple[tuple[str, int], ...]
     guards: tuple[tuple[str, int], ...]
@@ -38,6 +60,7 @@ class Rule:
     gain_sds: float = MARGIN_SDS
     fixed: tuple[Fixed, ...] = ()
     centred: tuple[str, ...] = ()
+    averaged: Cells | None = None
 
     @property
     def not_worse(self) -> tuple[tuple[str, int], ...]:
@@ -58,13 +81,19 @@ RULES = {
         (
             ("precision", 1),
             ("repeat_excess", -1),
-            ("kept_lift", 1),
+            ("kept_lift_cells", 1),
             ("laion_pct", 1),
             ("auc_within", 1),
         ),
         KINDS,
         "kept_lift",
         centred=("auc_within",),
+        averaged=Cells(
+            "kept_lift",
+            "kept_lift_cells",
+            long=("place@200", "5000@200"),
+            mixed=("5000@12", "5000@50", "5000@200"),
+        ),
     ),
     "story-yours": Rule(
         (("rated_auc", 1), ("set_repetition", -1)),
@@ -227,6 +256,49 @@ def gain_check(rule: Rule, bars: Bars, name: str, sign: int) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def cells_check(bars: Bars, cells: Cells, sign: int, line: float | None) -> dict[str, Any]:
+    """The mean of a measure's cells, each gain capped at its own null spread's bar."""
+    mine = [c for c in cells.of(bars.paired) if moved(bars.paired, cells.key(c), sign)]
+    laddered = cells.of(bars.ladder[0]["sd"])
+    missing = sorted(set(laddered) - set(mine))
+    unladdered = sorted(set(mine) - set(laddered))
+    out: dict[str, Any] = {"check": "not worse", "measure": cells.name, "cells": laddered}
+    if missing or unladdered or not laddered:
+        return {**out, "missing": missing, "unladdered": unladdered, "ok": False}
+    spreads = {c: bars.ordinary(cells.key(c)) for c in laddered}
+    gains = [
+        min(needed(bars.paired, cells.key(c), sign)[0], CELL_CAP_SDS * spreads[c].value)
+        for c in laddered
+    ]
+    gain = sum(gains) / len(gains)
+    x = MARGIN_SDS * sum(found.value for found in spreads.values()) / len(spreads)
+    bar = x if line is None else min(x, line)
+    registered = {} if line is None else {"x": x, "line": line}
+    rungs = next(iter(spreads.values())).rungs
+    return {
+        **out, "gain": gain, "bar": -bar, **registered, "spread": x / MARGIN_SDS,
+        "rungs": list(rungs), "ok": holds(gain, -bar),
+    }  # fmt: skip
+
+
+def pooled_checks(bars: Bars, cells: Cells, sign: int) -> list[dict[str, Any]]:
+    out = []
+    laddered = set(cells.of(bars.ladder[0]["sd"]))
+    for cell in cells.mixed:
+        name = cells.key(cell)
+        if cell in cells.long or cell not in laddered or moved(bars.paired, name, sign) is None:
+            continue
+        gain, _ = needed(bars.paired, name, sign)
+        found = bars.ordinary(name)
+        bar = -POOLED_SDS * found.value
+        check = {
+            "check": "pooled cell", "measure": name, "gain": gain, "bar": bar,
+            **read_from(found), "ok": holds(gain, bar),
+        }  # fmt: skip
+        out.append(check)
+    return out
+
+
 def guard_check(bars: Bars, name: str, sign: int, line: float | None) -> dict[str, Any]:
     gain, _ = needed(bars.paired, name, sign)
     found = bars.guard(name)
@@ -264,24 +336,58 @@ def fixed_check(
     }  # fmt: skip
 
 
-def cell_check(paired: dict[str, Any], cells: str) -> dict[str, Any]:
+def cell_check(paired: dict[str, Any], cells: str, skip: Collection[str] = ()) -> dict[str, Any]:
     worse = sorted(
-        name.split(":", 1)[1]
+        cell
         for name, got in paired.items()
-        if name.startswith(f"{cells}:") and "interval_99" in got and got["interval_99"][1] < 0
+        if name.startswith(f"{cells}:")
+        and (cell := name.split(":", 1)[1]) not in skip
+        and "interval_99" in got
+        and got["interval_99"][1] < 0
     )
     return {"check": "no cell shown worse", "worse": worse, "ok": not worse}
 
 
-def speed_check(paired: dict[str, Any]) -> dict[str, Any]:
-    before = float(paired["seconds"]["champion"])
-    after = float(paired["seconds"]["candidate"])
-    ok = after <= max(SPEED_RATIO * before, before + SPEED_SLACK)
-    return {"check": "speed", "champion": before, "candidate": after, "ok": ok}
+def fast_enough(champion: float, candidate: float) -> bool:
+    return candidate <= max(SPEED_RATIO * champion, champion + SPEED_SLACK)
+
+
+def timed(runs: Sequence[Mapping[str, Mapping[str, float]]]) -> dict[str, Any]:
+    """Each side's slowest pool by its fastest run there."""
+    held = [set(r[side]) for r in runs for side in ("champion", "candidate")]
+    pools = held[0] if held else set()
+    if not pools or any(other != pools for other in held):
+        raise NoBarError("the timing runs do not hold the same pools on both sides")
+    champion, candidate = (
+        max(min(float(r[side][pool]) for r in runs) for pool in pools)
+        for side in ("champion", "candidate")
+    )
+    return {
+        "champion": champion, "candidate": candidate, "runs": len(runs),
+        "ok": fast_enough(champion, candidate),
+    }  # fmt: skip
+
+
+def long_flags(paired: dict[str, Any], cells: Cells, sign: int) -> list[dict[str, Any]]:
+    out = []
+    for cell in cells.long:
+        name = cells.key(cell)
+        got = moved(paired, name, sign)
+        if got is None:
+            continue
+        bar = -LONG_FALL * float(paired[name]["champion"])
+        if not holds(got[0], bar):
+            out.append({"measure": name, "gain": got[0], "bar": bar})
+    return out
 
 
 def flagged(rule: Rule, bars: Bars, tier: str) -> list[dict[str, Any]]:
     out = []
+    if rule.averaged:
+        out += long_flags(bars.paired, rule.averaged, dict(rule.guards)[rule.averaged.name])
+    seconds = bars.paired.get("seconds")
+    if seconds and not fast_enough(float(seconds["champion"]), float(seconds["candidate"])):
+        out.append({"measure": "seconds", **seconds})
     here = [(f.measure, f.sign) for f in rule.fixed if tier not in f.tiers]
     for name, sign in (*rule.flags, *here):
         got = moved(bars.paired, name, sign)
@@ -317,17 +423,23 @@ def decide(
         return {"decision": "fail", "overlap": overlap, "rungs": [], "checks": [out], "flags": []}
     bars = Bars(rule, paired, ladder)
     gains = [gain_check(rule, bars, name, sign) for name, sign in rule.gains]
+    averaged = rule.averaged
     guards = [
-        guard_check(bars, name, sign, (lines or {}).get(name)) for name, sign in rule.not_worse
+        cells_check(bars, averaged, sign, (lines or {}).get(name))
+        if averaged and name == averaged.name
+        else guard_check(bars, name, sign, (lines or {}).get(name))
+        for name, sign in rule.not_worse
     ]
+    if averaged:
+        guards += pooled_checks(bars, averaged, dict(rule.guards)[averaged.name])
     guards += [
         fixed_check(track, bars, fixed, tier, allowances or {})
         for fixed in rule.fixed
         if tier in fixed.tiers
     ]
-    guards.append(speed_check(paired))
     if rule.cells:
-        guards.append(cell_check(paired, rule.cells))
+        skip = averaged.mixed if averaged and averaged.measure == rule.cells else ()
+        guards.append(cell_check(paired, rule.cells, skip))
     decision = "fail"
     if all(c["ok"] for c in guards):
         if any(c["ok"] for c in gains):
@@ -353,6 +465,8 @@ def line_problem(track: str, lines: Any) -> str | None:
         return "guard_lines is one JSON object of measure: positive number"
     rule = RULES[track]
     for name, line in lines.items():
+        if rule.averaged and name == rule.averaged.measure:
+            return f"{name!r} is judged by its cells: set the line on {rule.averaged.name!r}"
         if name in {f.measure for f in rule.fixed}:
             return f"{name!r} is a fixed guard of {track}: its line is its margin"
         if name not in dict(rule.not_worse):
@@ -363,8 +477,42 @@ def line_problem(track: str, lines: Any) -> str | None:
     return None
 
 
+def cell_problems(
+    cells: Cells, rungs: list[dict[str, Any]], champion: Mapping[str, float] | None
+) -> list[str]:
+    sets = {tuple(cells.of(r.get("sd", {}))) for r in rungs}
+    if len(sets) > 1:
+        every = [set(found) for found in sets]
+        differ = sorted(set[str]().union(*every) - every[0].intersection(*every[1:]))
+        return [f"the rungs do not hold the same {cells.measure} cells ({', '.join(differ)})"]
+    if sets == {()}:
+        return [f"the null ladder has no {cells.measure} cells"]
+    wide = sorted(
+        {
+            cell
+            for rung in rungs
+            for cell in cells.of(rung["sd"])
+            if champion is not None
+            and cells.key(cell) in champion
+            and rung["sd"][cells.key(cell)] > LONG_FALL * float(champion[cells.key(cell)])
+        }
+    )
+    if wide:
+        why = (
+            f"the null spread of {cells.measure} in {', '.join(wide)} is more than half the "
+            f"champion's {cells.measure} there, so one photo may decide it: the cells "
+            f"{cells.name} averages are to be chosen again, by a patch to verdict.py"
+        )
+        return [why]
+    return []
+
+
 def unreadable(rule: Rule, rungs: list[dict[str, Any]], tier: str) -> list[str]:
-    names = [name for name, _ in rule.not_worse if name not in rule.centred]
+    names = [
+        name
+        for name, _ in rule.not_worse
+        if name not in rule.centred and not (rule.averaged and name == rule.averaged.name)
+    ]
     names += [f.measure for f in rule.fixed if f.capped and tier in f.tiers]
     tables = [(name, "sd") for name in names]
     tables += [(name, table) for name in rule.centred for table in ("sd_centred", "se")]
@@ -396,6 +544,7 @@ def ready(
     held: Collection[str],
     overlap: float | None = None,
     dev: list[dict[str, Any]] | None = None,
+    champion: Mapping[str, float] | None = None,
 ) -> list[str]:
     """What a verdict on this tier would lack, each with the command that mends it."""
     rule = RULES[track]
@@ -409,6 +558,8 @@ def ready(
     if any(int(r["nulls"]) < MIN_NULLS for r in rungs):
         problems.append(f"{tier}'s null ladder has fewer than {MIN_NULLS} nulls a rung: run {null}")
     problems += [f"{tier}: {p}: run {null}" for p in unreadable(rule, rungs, tier)]
+    if rule.averaged:
+        problems += [f"{tier}: {p}" for p in cell_problems(rule.averaged, rungs, champion)]
     for fixed in rule.fixed:
         if tier not in fixed.tiers:
             continue

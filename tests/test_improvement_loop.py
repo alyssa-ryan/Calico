@@ -10,9 +10,11 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 
 from calico.errors import InvalidRequestError
+from calico.selection.context import FeatureView
 from tests import factories as f
 
 TOOLS = Path(__file__).resolve().parents[1] / "claude" / "improvement-loop" / "tools"
@@ -30,6 +32,7 @@ import public_check  # noqa: E402
 import receipts  # noqa: E402
 import review_prompt  # noqa: E402
 import reviews  # noqa: E402
+import screen_check  # noqa: E402
 import splits  # noqa: E402
 import summarize  # noqa: E402
 import verdict  # noqa: E402
@@ -5040,3 +5043,515 @@ def test_a_champion_cell_without_a_value_is_left_out(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(summarize, "summary", lambda *_: found)
     assert loop.champion_cells("strongest-general", "dev") == {f"{KEPT}:place@12": 1.5}
     assert loop.champion_cells(TRACK, "dev") is None
+
+
+SCREENED = tuple(f"claude/improvement-loop/tracks/{TRACK}/{c}.toml" for c in ("q0", "dino"))
+PLAN = "claude/improvement-loop/proposals/plan.md"
+
+
+@dataclasses.dataclass
+class Screens:
+    bench: Bench
+    root: Path
+    dirty: set[str]
+    checked: list[list[str]]
+    evaluated: list[list[Path]]
+
+    def batch(self, *more: str, name: str = "b1", given: tuple[str, ...] = SCREENED) -> int:
+        argv = ["batch", name, "--plan", PLAN]
+        for config in given:
+            argv += ["--screen", config]
+        return ran(*argv, *more)
+
+    def written(self, name: str = "b1") -> dict[str, Any]:
+        found: dict[str, Any] = json.loads((loop.SCREENS / f"{name}.json").read_text())
+        return found
+
+
+@pytest.fixture
+def screens(bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Screens:
+    made = Screens(bench, tmp_path, set(), [], [])
+    monkeypatch.setattr(loop, "SCREENS", tmp_path / "claude/improvement-loop/proposals/screens")
+    monkeypatch.setattr(loop, "REPORTS", tmp_path / "claude/improvement-loop/reports")
+    monkeypatch.setattr(loop, "changed_files", lambda: set(made.dirty))
+    (tmp_path / PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / PLAN).write_text("the plan")
+
+    def check(argv: list[str], *_: Any, **__: Any) -> int:
+        made.checked.append(argv)
+        return 0
+
+    def evaluate(track: str, tier: str, given: list[Path], out: Path, **_: Any) -> None:
+        assert (track, tier) == (TRACK, "dev")
+        made.evaluated.append(given)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"screened")
+
+    monkeypatch.setattr(loop, "run_sandboxed", check)
+    monkeypatch.setattr(loop, "run_harness", evaluate)
+    return made
+
+
+def test_a_batch_pins_the_code_the_measures_and_each_tracks_champion_and_dev_ladder(
+    screens: Screens,
+) -> None:
+    assert screens.batch("--room", SCREENED[1]) == 0
+    got = screens.written()
+    assert (got["name"], got["plan"]) == ("b1", PLAN)
+    assert (got["src"], got["tools"], got["measures"]) == (
+        RECORD["trees"]["src/"],
+        TREES["claude/improvement-loop/tools/"],
+        "m",
+    )
+    track = got["tracks"][TRACK]
+    assert track["champion"] == configs.champion_sha256(TRACK)
+    assert track["dev_ladder"] == ledger.ladder_sha256(TRACK, "dev")
+    assert track["screens"] == [
+        {
+            "config": SCREENED[0],
+            "name": "y-q0",
+            "options_sha256": configs.options_sha256(guard.REPO / SCREENED[0]),
+            "room": False,
+        },
+        {
+            "config": SCREENED[1],
+            "name": "y-dino",
+            "options_sha256": configs.options_sha256(guard.REPO / SCREENED[1]),
+            "room": True,
+        },
+    ]
+    assert screens.bench.said[-1] == (
+        ["claude/improvement-loop/proposals/screens/b1.json"],
+        "Loop: screens b1 registered",
+    )
+
+
+@pytest.mark.parametrize(
+    ("given", "more", "says"),
+    [
+        ((CANDIDATE,), (), "already read on dev"),
+        ((SCREENED[0], SCREENED[0]), (), "twice"),
+        (SCREENED, ("--room", CANDIDATE), "not one of the screens"),
+        ((f"claude/improvement-loop/tracks/{TRACK}/champion.toml",), (), "champion"),
+    ],
+)
+def test_a_batch_takes_new_configs_only(
+    screens: Screens, given: tuple[str, ...], more: tuple[str, ...], says: str
+) -> None:
+    with pytest.raises(guard.Refused, match=says):
+        screens.batch(*more, given=given)
+    assert not loop.SCREENS.exists()
+
+
+def test_a_batch_takes_each_name_once_and_never_the_champions(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = loop.screen_of
+    names = {SCREENED[1]: "y-q0"}
+
+    def renamed(path: str) -> dict[str, Any]:
+        found = real(path)
+        return {**found, "name": names.get(found["config"], found["name"])}
+
+    monkeypatch.setattr(loop, "screen_of", renamed)
+    with pytest.raises(guard.Refused, match="name y-q0 twice"):
+        screens.batch()
+    names[SCREENED[1]] = tomllib.loads(configs.champion(TRACK).read_text())["name"]
+    with pytest.raises(guard.Refused, match="champion's name"):
+        screens.batch()
+    assert not loop.SCREENS.exists()
+
+
+def test_a_config_without_a_name_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "claude/improvement-loop/tracks" / TRACK
+    folder.mkdir(parents=True)
+    (folder / "x.toml").write_text(f'track = "{TRACK}"\n')
+    monkeypatch.setattr(guard, "REPO", tmp_path)
+    monkeypatch.setattr(guard, "LOOP", tmp_path / "claude/improvement-loop")
+    with pytest.raises(guard.Refused, match="no name"):
+        loop.screen_of(f"claude/improvement-loop/tracks/{TRACK}/x.toml")
+
+
+def test_a_batch_whose_commit_is_refused_leaves_no_file(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_: Any, **__: Any) -> str:
+        raise guard.Refused("no")
+
+    monkeypatch.setattr(loop, "commit", refused)
+    with pytest.raises(guard.Refused, match="no"):
+        screens.batch()
+    assert not (loop.SCREENS / "b1.json").exists()
+
+
+def test_a_batch_name_is_written_once(screens: Screens) -> None:
+    screens.batch()
+    with pytest.raises(guard.Refused, match="already"):
+        screens.batch()
+    with pytest.raises(guard.Refused, match="name"):
+        screens.batch(name="B 1")
+    with pytest.raises(guard.Refused, match="name"):
+        ran("screen", "../b1")
+    copied = loop.SCREENS / "b2.json"
+    copied.write_text((loop.SCREENS / "b1.json").read_text())
+    with pytest.raises(guard.Refused, match="names itself b1"):
+        ran("screen", "b2")
+
+
+def test_a_batch_stores_each_path_as_the_repository_names_it(screens: Screens) -> None:
+    screens.batch("--room", f"./{SCREENED[1]}", given=(f"./{SCREENED[0]}", SCREENED[1]))
+    held = screens.written()["tracks"][TRACK]["screens"]
+    assert [(s["config"], s["room"]) for s in held] == [(SCREENED[0], False), (SCREENED[1], True)]
+
+
+def test_a_batch_refuses_a_registered_or_looked_at_config_or_the_margins_reference(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt = screens.bench.attempt(candidate=SCREENED[0])
+    with pytest.raises(guard.Refused, match="registered"):
+        screens.batch()
+    ledger.record(outcome(attempt), head="h", registered_in="r", decided=True)
+    monkeypatch.setattr(loop, "same_pair", lambda *_: True)
+    ledger.log_look({"track": TRACK, "tier": "validation", "kind": "look", "attempt": attempt})
+    with pytest.raises(guard.Refused, match="had its look"):
+        screens.batch()
+    monkeypatch.setattr(loop, "same_pair", lambda *_: False)
+    refer_to(SCREENED[0])
+    with pytest.raises(guard.Refused, match="reference"):
+        screens.batch()
+    assert not loop.SCREENS.exists()
+
+
+def test_a_batch_and_a_screen_refuse_ladders_that_cannot_decide_and_uncommitted_code(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch(name="b0")
+    ledger.bar({"track": TRACK, "name": "dev_ladder_measures", "value": "old", "reason": "r"})
+    for argv in (("batch", "b1", "--plan", PLAN, "--screen", SCREENED[1]), ("screen", "b0")):
+        with pytest.raises(guard.Refused, match="no verdict could be given"):
+            ran(*argv)
+    monkeypatch.setattr(loop, "uncommitted", lambda: ["claude/improvement-loop/tracks/x.toml"])
+    with pytest.raises(guard.Refused, match="commit first"):
+        ran("screen", "b0")
+    assert screens.evaluated == []
+
+
+def screen_row(name: str, batch: str = "b0", config: str = SCREENED[0]) -> None:
+    sha = configs.options_sha256(guard.REPO / config)
+    ledger.log_look(
+        {"track": TRACK, "tier": "dev", "kind": "screen", "batch": batch, "screen": name,
+         "options_sha256": sha}
+    )  # fmt: skip
+
+
+def test_a_config_screened_in_another_batch_is_never_screened_again(screens: Screens) -> None:
+    screen_row("y-q0")
+    with pytest.raises(guard.Refused, match="screened in b0"):
+        screens.batch()
+    screens.batch(given=SCREENED[1:])
+    screen_row("y-dino", batch="b2", config=SCREENED[1])
+    with pytest.raises(guard.Refused, match="screened in b2"):
+        ran("screen", "b1")
+
+
+READ = {"decision": "fail", "overlap": 0.6, "checks": [], "flags": []}
+
+
+def test_a_screen_runs_its_batch_once_logs_every_reading_and_spends_no_look(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    monkeypatch.setattr(loop, "screen_reading", lambda *_: READ)
+    assert ran("screen", "b1") == 0
+    (given,) = screens.evaluated
+    assert [str(p) for p in given] == [str(guard.REPO / c) for c in SCREENED]
+    rows = ledger.read(ledger.LOOKS)
+    assert [(r["kind"], r.get("screen")) for r in rows] == [
+        ("screen", "y-q0"),
+        ("screen", "y-dino"),
+        ("screen_outcome", None),
+    ]
+    first = rows[0]
+    assert (first["batch"], first["tier"], first["reading"]) == ("b1", "dev", READ)
+    assert first["src"] == RECORD["trees"]["src/"]
+    assert first["report_sha256"] == hashlib.sha256(b"screened").hexdigest()
+    assert rows[-1]["outcome"] == {"outcome": "stop", "screen": None, "refuted": [], "flagged": []}
+    assert ledger.validation_looks() == []
+    paths, message = screens.bench.said[-1]
+    assert message == "Loop: screens b1 read on dev"
+    assert paths == [first["report"], "looks.jsonl"]
+    assert first["report"].startswith(f"claude/improvement-loop/reports/{TRACK}/dev/")
+    assert first["report"].endswith("-screen-b1.json.gz")
+    with pytest.raises(guard.Refused, match="already ran"):
+        ran("screen", "b1")
+
+
+def test_a_screen_runs_only_from_its_batch_as_committed(screens: Screens) -> None:
+    screens.batch()
+    screens.dirty.add("claude/improvement-loop/proposals/screens/b1.json")
+    with pytest.raises(guard.Refused, match="commit"):
+        ran("screen", "b1")
+    with pytest.raises(guard.Refused, match="no batch"):
+        ran("screen", "b9")
+    assert screens.evaluated == []
+
+
+@pytest.mark.parametrize(
+    ("moved", "named"),
+    [
+        ("measures", "measures"),
+        ("src", "src"),
+        ("tools", "tools"),
+        ("ladder", "dev ladder"),
+        ("config", "q0.toml"),
+        ("rules", "rules"),
+        ("name", "q0.toml"),
+    ],
+)
+def test_a_screen_refuses_what_moved_since_its_batch(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch, moved: str, named: str
+) -> None:
+    screens.batch()
+    real_sha, real_of = configs.options_sha256, loop.screen_of
+    match moved:
+        case "measures":
+            monkeypatch.setattr(lock, "now", lambda: "m2")
+        case "src":
+            monkeypatch.setattr(loop, "src_tree", lambda _: "t2")
+        case "tools":
+            monkeypatch.setattr(
+                loop, "trees", lambda: {**TREES, "claude/improvement-loop/tools/": "9"}
+            )
+        case "ladder":
+            null_ladder(TRACK, "dev", [rung(0.1, 0.9, {"auc_within": 0.001})])
+        case "config":
+            monkeypatch.setattr(
+                configs,
+                "options_sha256",
+                lambda path: "0" * 64 if path.name == "q0.toml" else real_sha(path),
+            )
+        case "rules":
+            monkeypatch.setattr(lock, "rules_now", lambda _: "other rules")
+        case "name":
+            monkeypatch.setattr(
+                loop,
+                "screen_of",
+                lambda path: {**real_of(path), **({"name": "y-q1"} if "q0" in path else {})},
+            )
+    with pytest.raises(guard.Refused, match="since the batch") as refused:
+        ran("screen", "b1")
+    said = str(refused.value)
+    assert named in said
+    assert "champion" not in said
+    assert screens.evaluated == []
+
+
+def test_a_config_read_on_dev_after_its_batch_is_refused_but_its_own_report_is_not(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    q0 = {"options_sha256": configs.options_sha256(guard.REPO / SCREENED[0])}
+    folder = loop.REPORTS / TRACK / "dev"
+    own = folder / "20270101-000000-screen-b1.json.gz"
+    other = folder / "20270101-000000-x-screen-b1.json.gz.json.gz"
+    held = screens.bench.report
+
+    def read(path: Path) -> dict[str, Any]:
+        if path.name in (own.name, other.name):
+            return {**held, "configs": {**held["configs"], "y-q0": q0}}
+        return held
+
+    monkeypatch.setattr(summarize, "read_report", read)
+    monkeypatch.setattr(loop, "screen_reading", lambda *_: READ)
+    own.write_bytes(b"left by a run that stopped")
+    other.write_bytes(b"another batch's")
+    with pytest.raises(guard.Refused, match="already read on dev"):
+        ran("screen", "b1")
+    other.unlink()
+    assert ran("screen", "b1") == 0
+
+
+def test_a_screen_whose_evaluation_or_commit_fails_logs_nothing(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    monkeypatch.setattr(loop, "screen_reading", lambda *_: READ)
+
+    def refused(*_: Any, **__: Any) -> None:
+        raise guard.Refused("the dev evaluation failed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(loop, "run_harness", refused)
+        with pytest.raises(guard.Refused, match="evaluation failed"):
+            ran("screen", "b1")
+    assert ledger.read(ledger.LOOKS) == []
+    monkeypatch.setattr(loop, "commit", refused)
+    with pytest.raises(guard.Refused):
+        ran("screen", "b1")
+    assert ledger.read(ledger.LOOKS) == []
+
+
+def test_a_reading_that_cannot_be_made_is_refused_and_nothing_is_logged(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    monkeypatch.setattr(loop, "dev_report", lambda *_: {**screens.bench.report, "champion": "y0"})
+    del screens.bench.paired["precision"]
+    with pytest.raises(guard.Refused, match="precision"):
+        ran("screen", "b1")
+    assert ledger.read(ledger.LOOKS) == []
+
+
+def test_a_screen_runs_only_after_its_pre_check_passes(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    monkeypatch.setattr(loop, "run_sandboxed", lambda *_, **__: 1)
+    with pytest.raises(guard.Refused, match="pre-check"):
+        ran("screen", "b1")
+    assert (screens.evaluated, ledger.read(ledger.LOOKS)) == ([], [])
+
+
+def test_the_pre_check_runs_in_the_sandbox_before_the_evaluation(
+    screens: Screens, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screens.batch()
+    monkeypatch.setattr(loop, "screen_reading", lambda *_: READ)
+    ran("screen", "b1")
+    (argv,) = screens.checked
+    assert argv[-1].endswith("tools/screen_check.py")
+
+
+def test_a_screen_is_read_as_a_quick_test_is_and_outside_the_ladder_is_unread(
+    screens: Screens,
+) -> None:
+    path = screens.root / dev_path(TRACK)
+    found = loop.screen_reading(TRACK, path, "c")
+    assert found["decision"] in ("pass", "partial", "fail")
+    assert found["overlap"] == pytest.approx(0.6)
+    screens.bench.paired["overlap"] = 0.1
+    assert "outside" in loop.screen_reading(TRACK, path, "c")["unread"]
+
+
+def gain(measure: str, value: float, bar: float, low: float = 0.001) -> dict[str, Any]:
+    return {"check": "gain", "measure": measure, "gain": value, "bar": bar, "low_90": low,
+            "ok": value >= bar and low > 0}  # fmt: skip
+
+
+def screen_read(decision: str, *checks: dict[str, Any], **over: Any) -> dict[str, Any]:
+    return {"decision": decision, "overlap": 0.7, "checks": list(checks), "flags": [], **over}
+
+
+def screened(name: str, found: dict[str, Any] | None, *, room: bool = False) -> dict[str, Any]:
+    return {"screen": name, "room": room, "reading": found}
+
+
+GUARD = {"check": "not worse", "measure": "within", "gain": 0.0, "bar": -0.01, "ok": True}
+REP = "set_repetition"
+
+
+def test_the_winner_is_the_largest_gain_over_its_bar_and_ties_go_by_name() -> None:
+    got = loop.screen_outcome(
+        [
+            screened("b", screen_read("pass", gain(REP, 0.04, 0.02))),
+            screened("a", screen_read("pass", gain(REP, 0.06, 0.03))),
+            screened("c", screen_read("pass", gain(REP, 0.03, 0.02), gain("siglip", 0.01, 0.002))),
+        ]
+    )
+    assert (got["outcome"], got["screen"]) == ("winner", "c")
+    tied = loop.screen_outcome(
+        [
+            screened("b", screen_read("pass", gain(REP, 0.04, 0.02))),
+            screened("a", screen_read("pass", gain(REP, 0.06, 0.03))),
+        ]
+    )
+    assert (tied["outcome"], tied["screen"]) == ("winner", "a")
+    zero = loop.screen_outcome([screened("z", screen_read("pass", gain(REP, 0.01, 0.0)))])
+    assert (zero["outcome"], zero["screen"]) == ("winner", "z")
+
+
+def test_a_pass_flagged_or_unmeasured_on_finished_stories_cannot_win() -> None:
+    flag = {"measure": "finished_beats_swaps", "gain": -0.1, "bar": -0.05}
+    flagged = screen_read("pass", gain(REP, 0.05, 0.02), flags=[flag])
+    unmeasured = screen_read("pass", gain(REP, 0.05, 0.02), unmeasured=["finished_beats_swaps"])
+    got = loop.screen_outcome([screened("a", flagged), screened("b", unmeasured)])
+    assert got == {"outcome": "stop", "screen": None, "refuted": [], "flagged": ["a", "b"]}
+
+
+def test_room_for_more_is_a_partial_of_a_room_screen_halfway_to_its_bar_with_its_guards() -> None:
+    half = screen_read("partial", gain(REP, 0.011, 0.02), GUARD)
+    got = loop.screen_outcome([screened("k", half, room=True)])
+    assert (got["outcome"], got["screen"]) == ("room", "k")
+    for found, room in (
+        (half, False),
+        (screen_read("partial", gain(REP, 0.009, 0.02), GUARD), True),
+        (screen_read("partial", gain(REP, 0.011, 0.02, low=-0.001), GUARD), True),
+        (screen_read("partial", gain(REP, 0.011, 0.02), {**GUARD, "ok": False}), True),
+        (screen_read("fail", gain(REP, 0.011, 0.02), GUARD), True),
+    ):
+        assert loop.screen_outcome([screened("k", found, room=room)])["outcome"] == "stop"
+
+
+def test_a_room_screen_that_repeats_more_by_its_bar_refutes_the_idea_beside_any_winner() -> None:
+    worse = screen_read("fail", gain(REP, -0.02, 0.02, low=-0.03), GUARD)
+    half = screen_read("partial", gain(REP, 0.011, 0.02), GUARD)
+    got = loop.screen_outcome([screened("k", worse, room=True), screened("j", half, room=True)])
+    assert got == {"outcome": "refuted", "screen": "k", "refuted": ["k"], "flagged": []}
+    winner = screened("w", screen_read("pass", gain("unfit_located", 0.2, 0.1)))
+    won = loop.screen_outcome([screened("k", worse, room=True), winner])
+    assert won == {"outcome": "winner", "screen": "w", "refuted": ["k"], "flagged": []}
+
+
+def test_an_unread_screen_decides_nothing() -> None:
+    got = loop.screen_outcome([screened("a", None), screened("b", None, room=True)])
+    assert got == {"outcome": "stop", "screen": None, "refuted": [], "flagged": []}
+
+
+class Seen:
+    """A world of four dev photos at two places and one validation photo."""
+
+    def __init__(self, models: Any, vectors: dict[str, Any] | None = None) -> None:
+        self.eng = self
+        self.models = models
+        self.vectors = {"p": np.ones((2, 3)), "q": np.ones((2, 3)), **(vectors or {})}
+        self.cat = self
+        self.keys = np.array(["p0", "p1", "q0", "q1", "v0"])
+        self.by_place = {"p": np.array([0, 1]), "q": np.array([2, 3]), "v": np.array([4])}
+
+    def view_feature(self) -> str:
+        return "dinov2"
+
+    def tier(self, key: str) -> str:
+        return "validation" if key.startswith("v") else "dev"
+
+    def features(self, rows: Any) -> tuple[list[Any], Any]:
+        place = str(self.keys[rows[0]])[0]
+        held = self.vectors[place]
+        kept = [object()] * (0 if held is None else len(held))
+        features = {} if held is None else {"dinov2": held, "kind": np.full((len(held), 2), 0.5)}
+        return kept, FeatureView(
+            embeddings=np.ones((len(kept), 3), np.float32), features=features, columns={}
+        )
+
+
+KINDS_MODEL = f.FakeModels({"shot_kind": f.FeatureLabels("shot_kind", "kind", ("wide", "detail"))})
+
+
+def test_the_pre_check_passes_a_catalogue_that_holds_what_the_options_read() -> None:
+    assert screen_check.problems(Seen(KINDS_MODEL)) == []
+
+
+def test_the_pre_check_names_a_missing_or_unlabelling_kinds_model() -> None:
+    assert "unavailable" in " ".join(screen_check.problems(Seen(f.FakeModels())))
+    scorer = f.FakeModels({"shot_kind": f.FeatureScore("shot_kind", "kind")})
+    assert "labels" in " ".join(screen_check.problems(Seen(scorer)))
+
+
+def test_the_pre_check_names_dev_photos_without_view_features() -> None:
+    lacking = screen_check.problems(Seen(KINDS_MODEL, {"q": None}))
+    assert any("q" in p and "view" in p for p in lacking)
+    broken = np.ones((2, 3))
+    broken[1] = np.nan
+    assert any("1 dev photo" in p for p in screen_check.problems(Seen(KINDS_MODEL, {"p": broken})))

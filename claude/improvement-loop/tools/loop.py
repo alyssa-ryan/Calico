@@ -5,9 +5,12 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +33,12 @@ if TYPE_CHECKING:
 HOMES = STATE / "homes"
 CURRENT = STATE / "home"
 LOGS = STATE / "logs"
+SCREENS = guard.LOOP / "proposals" / "screens"
+REPORTS = guard.LOOP / "reports"
+TOOLS = "claude/improvement-loop/tools/"
+BATCH_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+ROOM_MEASURE = "set_repetition"
+FINISHED = "finished_beats_swaps"
 
 
 def say(text: str) -> None:
@@ -848,6 +857,330 @@ def cmd_time(args: argparse.Namespace) -> int:
     return 0
 
 
+def repo_path(path: str) -> str:
+    return (guard.REPO / path).resolve().relative_to(guard.REPO.resolve()).as_posix()
+
+
+def screen_of(path: str) -> dict[str, Any]:
+    named = repo_path(path)
+    config = guard.REPO / named
+    if not config.is_file():
+        raise Refused(f"{path}: no such config")
+    held = tomllib.loads(config.read_text())
+    track = str(held.get("track", ""))
+    if track not in guard.TRACKS:
+        raise Refused(f"{path} names no track of the loop")
+    guard.track_config(track, named)
+    if not held.get("name"):
+        raise Refused(f"{path} has no name: the report keys each config by its name")
+    return {
+        "track": track,
+        "config": named,
+        "name": str(held["name"]),
+        "options_sha256": configs.options_sha256(config),
+    }
+
+
+def screened_in(sha: str) -> str | None:
+    for row in ledger.read(ledger.LOOKS):
+        if row.get("kind") == "screen" and row.get("options_sha256") == sha:
+            return str(row["batch"])
+    return None
+
+
+def read_on_dev(track: str, own: str) -> dict[str, str]:
+    """Every config's options in today's dev reports of this champion and measures, but
+    this batch's own, with the report that holds it."""
+    import summarize
+
+    folder = REPORTS / track / "dev"
+    champion, measures = configs.champion_sha256(track), lock.now()
+    found: dict[str, str] = {}
+    for path in sorted(folder.glob("*.json.gz")) if folder.is_dir() else []:
+        if path.name.endswith(f"-screen-{own}.json.gz"):
+            continue
+        report = summarize.read_report(path)
+        held, first = report.get("configs", {}), report.get("champion")
+        if report.get("measures") != measures:
+            continue
+        if held.get(first, {}).get("options_sha256") != champion:
+            continue
+        for name, config in held.items():
+            if name != first and config.get("options_sha256"):
+                found.setdefault(str(config["options_sha256"]), rel(path))
+    return found
+
+
+def refuse_unscreenable(screen: dict[str, Any], batch: str, on_dev: dict[str, str]) -> None:
+    track, path, sha = screen["track"], screen["config"], screen["options_sha256"]
+    pinned = pins(track, path)
+    refuse_registered(track, sha)
+    refuse_looked_at(track, pinned)
+    other = screened_in(sha)
+    if other and other != batch:
+        raise Refused(f"{path} was screened in {other}: a config is screened once")
+    if sha in on_dev:
+        raise Refused(
+            f"{path} was already read on dev ({on_dev[sha]}): a screen is registered before "
+            "it is read"
+        )
+
+
+def champion_name(track: str) -> str:
+    return str(tomllib.loads(configs.champion(track).read_text())["name"])
+
+
+def refuse_names(given: list[dict[str, Any]]) -> None:
+    seen: set[tuple[str, str]] = set()
+    for screen in given:
+        track, name = screen["track"], screen["name"]
+        if name == champion_name(track):
+            raise Refused(f"{screen['config']} has the champion's name ({name})")
+        if (track, name) in seen:
+            raise Refused(f"{track} would screen the name {name} twice")
+        seen.add((track, name))
+
+
+def refuse_batch(name: str, given: list[dict[str, Any]], rooms: set[str]) -> None:
+    if len({s["options_sha256"] for s in given}) != len(given):
+        raise Refused("a config is named twice, or two do the same")
+    extra = rooms - {s["config"] for s in given}
+    if extra:
+        raise Refused(f"{sorted(extra)} is not one of the screens")
+    refuse_names(given)
+    tracks = sorted({s["track"] for s in given})
+    for track in tracks:
+        on_dev = read_on_dev(track, name)
+        for screen in (s for s in given if s["track"] == track):
+            refuse_unscreenable(screen, name, on_dev)
+        refuse_unready(track)
+
+
+def batch_record(
+    name: str, plan: str, given: list[dict[str, Any]], rooms: set[str]
+) -> dict[str, Any]:
+    tracks = sorted({s["track"] for s in given})
+    return {
+        "name": name,
+        "plan": plan,
+        "src": src_tree("HEAD"),
+        "tools": trees()[TOOLS],
+        "measures": lock.now(),
+        "tracks": {
+            track: {
+                "champion": configs.champion_sha256(track),
+                "dev_ladder": ledger.ladder_sha256(track, "dev"),
+                "rules": lock.rules_now(track),
+                "screens": [
+                    {**{k: s[k] for k in ("config", "name", "options_sha256")},
+                     "room": s["config"] in rooms}
+                    for s in given
+                    if s["track"] == track
+                ],
+            }
+            for track in tracks
+        },
+    }  # fmt: skip
+
+
+def refuse_batch_name(name: str) -> None:
+    if not BATCH_NAME.fullmatch(name):
+        raise Refused(f"{name!r}: a batch's name is lower-case letters, digits and hyphens")
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    """Writes and commits a batch of screens: their registration, before any is read."""
+    refuse_uncommittable()
+    refuse_uncommitted("a batch pins the code as committed")
+    refuse_batch_name(args.name)
+    path = SCREENS / f"{args.name}.json"
+    if path.exists():
+        raise Refused(f"{rel(path)} already exists: a batch is written once")
+    if not (REPO / args.plan).is_file():
+        raise Refused(f"{args.plan}: no such plan")
+    given = [screen_of(c) for c in args.screen]
+    rooms = {repo_path(r) for r in args.room}
+    refuse_batch(args.name, given, rooms)
+    SCREENS.mkdir(parents=True, exist_ok=True)
+    with unwritten_if_refused(path, undo=lambda: path.unlink(missing_ok=True)):
+        path.write_text(
+            json.dumps(batch_record(args.name, args.plan, given, rooms), indent=1) + "\n"
+        )
+        commit([rel(path)], f"Loop: screens {args.name} registered")
+    say(f"registered {rel(path)}: run it with `loop screen {args.name}`")
+    return 0
+
+
+def batch_of(name: str) -> dict[str, Any]:
+    refuse_batch_name(name)
+    path = SCREENS / f"{name}.json"
+    if not path.is_file():
+        raise Refused(f"no batch {name!r} in {rel(SCREENS)}: write it with `loop batch`")
+    if changed_in([rel(path)]):
+        raise Refused(f"{rel(path)} differs from its commit: a batch runs as committed")
+    found: dict[str, Any] = json.loads(path.read_text())
+    if found.get("name") != name:
+        raise Refused(f"{rel(path)} names itself {found.get('name')}: a batch runs as its own")
+    return found
+
+
+def refuse_moved_since(batch: dict[str, Any]) -> None:
+    now_ = {"src": src_tree("HEAD"), "tools": trees()[TOOLS], "measures": lock.now()}
+    moved = [k for k, v in now_.items() if batch[k] != v]
+    for track, held in batch["tracks"].items():
+        for part, value in (
+            ("champion", configs.champion_sha256(track)),
+            ("dev ladder", ledger.ladder_sha256(track, "dev")),
+            ("rules", lock.rules_now(track)),
+        ):
+            if held[part.replace(" ", "_")] != value:
+                moved.append(f"{track}'s {part}")
+        for screen in held["screens"]:
+            now_of = screen_of(screen["config"])
+            if (now_of["options_sha256"], now_of["name"]) != (
+                screen["options_sha256"],
+                screen["name"],
+            ):
+                moved.append(screen["config"])
+    if moved:
+        raise Refused(f"changed since the batch was written: {moved}; write a new batch")
+
+
+def unmeasured(track: str, paired: dict[str, Any]) -> list[str]:
+    rule = verdict.RULES[track]
+    read = {n for n, _ in rule.flags} | {f.measure for f in rule.fixed}
+    return [FINISHED] if FINISHED in read and verdict.moved(paired, FINISHED, 1) is None else []
+
+
+def screen_reading(track: str, path: Path, name: str) -> dict[str, Any]:
+    import summarize
+
+    report = dev_report(path, name)
+    paired = summarize.paired(report, report["champion"], name)
+    try:
+        found = dict(margins.decide(track, paired, ledger.ladder(track, "dev"), tier="dev"))
+    except verdict.OutsideLadderError as exc:
+        return {"unread": str(exc)}
+    except verdict.NoBarError as exc:
+        raise Refused(f"{name} cannot be read ({exc}): no screen was logged") from None
+    lacking = unmeasured(track, paired)
+    return {**found, "unmeasured": lacking} if lacking else found
+
+
+def best_ratio(found: dict[str, Any]) -> float:
+    return max(
+        float(c["gain"]) / float(c["bar"]) if float(c["bar"]) > 0 else math.inf
+        for c in found["checks"]
+        if c["check"] == "gain" and c["ok"]
+    )
+
+
+def repetition(found: dict[str, Any]) -> dict[str, Any] | None:
+    return next(
+        (c for c in found["checks"] if c["check"] == "gain" and c["measure"] == ROOM_MEASURE),
+        None,
+    )
+
+
+def is_room(found: dict[str, Any]) -> bool:
+    rep = repetition(found)
+    guards = [c for c in found["checks"] if c["check"] != "gain"]
+    return (
+        found["decision"] == "partial"
+        and rep is not None
+        and float(rep["gain"]) >= float(rep["bar"]) / 2
+        and float(rep["low_90"]) > 0
+        and all(c["ok"] for c in guards)
+    )
+
+
+def refutes(found: dict[str, Any]) -> bool:
+    rep = repetition(found)
+    return rep is not None and float(rep["gain"]) <= -float(rep["bar"])
+
+
+def finished_held(found: dict[str, Any]) -> bool:
+    flagged = any(f.get("measure") == FINISHED for f in found.get("flags", []))
+    return not flagged and FINISHED not in found.get("unmeasured", [])
+
+
+def screen_outcome(seen: list[dict[str, Any]]) -> dict[str, Any]:
+    read = sorted((s for s in seen if s["reading"] is not None), key=lambda s: str(s["screen"]))
+    passed = [s for s in read if s["reading"]["decision"] == "pass"]
+    cleared = [s for s in passed if finished_held(s["reading"])]
+    rooms = [s for s in read if s["room"]]
+    refuted = [s["screen"] for s in rooms if refutes(s["reading"])]
+    found = {
+        "refuted": refuted,
+        "flagged": [s["screen"] for s in passed if not finished_held(s["reading"])],
+    }
+    if cleared:
+        best = min(cleared, key=lambda s: (-best_ratio(s["reading"]), str(s["screen"])))
+        return {"outcome": "winner", "screen": best["screen"], **found}
+    if refuted:
+        return {"outcome": "refuted", "screen": refuted[0], **found}
+    room = next((s["screen"] for s in rooms if is_room(s["reading"])), None)
+    return {"outcome": "room" if room else "stop", "screen": room, **found}
+
+
+def refuse_unrunnable(name: str, batch: dict[str, Any]) -> None:
+    if any(r.get("batch") == name for r in ledger.read(ledger.LOOKS)):
+        raise Refused(f"{name} already ran: a batch is read once")
+    refuse_moved_since(batch)
+    for track, held in batch["tracks"].items():
+        on_dev = read_on_dev(track, name)
+        for screen in held["screens"]:
+            refuse_unscreenable({"track": track, **screen}, name, on_dev)
+        refuse_unready(track)
+    check = ["python", str(guard.LOOP / "tools" / "screen_check.py")]
+    if run_sandboxed(check, mode=guard.look_mode("dev")) != 0:
+        raise Refused("the pre-check found the catalogue lacking (above): no screen ran")
+
+
+def screen_track(name: str, track: str, held: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    out = REPORTS / track / "dev" / f"{stamp()}-screen-{name}.json.gz"
+    run_harness(track, "dev", [guard.REPO / s["config"] for s in held["screens"]], out)
+    common = {"track": track, "tier": "dev", "batch": name}
+    made = {"head": head(), "src": src_tree("HEAD"), "report": rel(out)}
+    rows, seen = [], []
+    for screen in held["screens"]:
+        found = screen_reading(track, out, screen["name"])
+        reading = None if "unread" in found else found
+        seen.append({"screen": screen["name"], "room": screen["room"], "reading": reading})
+        rows.append(
+            {**common, "kind": "screen", "screen": screen["name"], "config": screen["config"],
+             "options_sha256": screen["options_sha256"], **made,
+             "report_sha256": file_sha256(out), "reading": found}
+        )  # fmt: skip
+    rows.append(
+        {**common, "kind": "screen_outcome", "pre_check": "passed",
+         "outcome": screen_outcome(seen)}
+    )  # fmt: skip
+    return rel(out), rows
+
+
+def cmd_screen(args: argparse.Namespace) -> int:
+    """Runs a committed batch of screens on dev, once, and logs every reading."""
+    refuse_uncommittable()
+    refuse_uncommitted("a screen is tied to a commit")
+    batch = batch_of(args.name)
+    refuse_unrunnable(args.name, batch)
+    reports: list[str] = []
+    rows: list[dict[str, Any]] = []
+    for track, held in batch["tracks"].items():
+        report, made = screen_track(args.name, track, held)
+        reports.append(report)
+        rows += made
+    with unwritten_if_refused(ledger.LOOKS):
+        for row in rows:
+            ledger.log_look(row)
+        commit([*reports, rel(ledger.LOOKS)], f"Loop: screens {args.name} read on dev")
+    shown = ("track", "kind", "screen", "reading", "outcome")
+    for row in rows:
+        say(json.dumps({k: row[k] for k in shown if k in row}))
+    return 0
+
+
 def cmd_reference(args: argparse.Namespace) -> int:
     refuse_uncommitted("a reference is tied to a commit's code and configs")
     config = guard.track_config(args.track, args.config)
@@ -1463,6 +1796,15 @@ def parser() -> argparse.ArgumentParser:
     tm = sub.add_parser("time")
     tm.add_argument("attempt")
     tm.set_defaults(func=cmd_time)
+    bt = sub.add_parser("batch")
+    bt.add_argument("name")
+    bt.add_argument("--plan", required=True)
+    bt.add_argument("--screen", action="append", required=True)
+    bt.add_argument("--room", action="append", default=[])
+    bt.set_defaults(func=cmd_batch)
+    sc = sub.add_parser("screen")
+    sc.add_argument("name")
+    sc.set_defaults(func=cmd_screen)
     rf = sub.add_parser("reference")
     rf.add_argument("track", choices=guard.TRACKS)
     rf.add_argument("--config", required=True)
